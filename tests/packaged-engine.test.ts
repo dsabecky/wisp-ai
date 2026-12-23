@@ -6,12 +6,23 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
+import * as NodeCrypto from '@effect/platform-node/NodeCrypto';
+import * as NodeFileSystem from '@effect/platform-node/NodeFileSystem';
+import { Effect, Layer, ManagedRuntime, Schema } from 'effect';
+import * as Sql from '@wisp/db/sql-database';
+import { rejectUnknownKeys } from '@wisp/protocol/checks';
 import { savedRoutine } from '@wisp/protocol/routines';
-import { ChatStore, conversationInstanceId } from '@wisp/bridge/chat-store';
-import { newChat } from '@wisp/bridge/chat-lifecycle';
+import { ChatRepository, conversationInstanceId, layer as chatLayer } from '@wisp/server/chat-repo';
+import { newChat } from '@wisp/server/chat-lifecycle';
+import { migrationsFolder } from '@wisp/db/migrate';
+import { defined } from './support.ts';
 
 const exec = promisify(execFile);
-test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
+/** The packaged engine under test; these tests run only when it is set. */
+const engineExecutable = process.env.WISP_TEST_ENGINE_EXECUTABLE;
+const packagedEngine = () =>
+  defined(engineExecutable, 'WISP_TEST_ENGINE_EXECUTABLE names the packaged engine');
+test.runIf(Boolean(engineExecutable))(
   'packaged engine supports SQLite and imports committed database history',
   { timeout: 60_000 },
   async () => {
@@ -19,17 +30,29 @@ test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
     const previous = path.join(root, 'previous');
     const destination = path.join(root, 'imported');
     await mkdir(path.join(previous, 'runtime'), { recursive: true });
-    const source = new ChatStore(path.join(previous, 'runtime/wisp.sqlite'), () => {});
+    const sourceFile = path.join(previous, 'runtime/wisp.sqlite');
+    // The previous installation's database stays open while the engine imports it.
+    const source = ManagedRuntime.make(
+      chatLayer().pipe(
+        Layer.provide(Sql.layer(sourceFile)),
+        Layer.provide([NodeFileSystem.layer, NodeCrypto.layerSecureRandom, NodeCrypto.layerDigest]),
+      ),
+    );
+    const chats = (work: (store: ChatRepository['Service']) => Effect.Effect<unknown, unknown>) =>
+      source.runPromise(Effect.flatMap(ChatRepository, work));
     try {
-      await source.load();
+      await chats((store) => store.load);
       const chat = {
         ...newChat('history', 'game'),
-        eveId: 'old-session',
+        agentSession: 'old-session',
         messages: [{ role: 'user' as const, text: 'History survives packaging 🧙' }],
       };
-      await source.flush([chat]);
-      expect((await readFile(source.file + '-wal')).length).toBeGreaterThan(0);
-      const routine = savedRoutine.parse({
+      await chats((store) => store.save([chat]));
+      expect((await readFile(sourceFile + '-wal')).length).toBeGreaterThan(0);
+      const routine = Schema.decodeUnknownSync(
+        savedRoutine,
+        rejectUnknownKeys,
+      )({
         id: 'review',
         title: 'Review',
         instruction: 'Review spells',
@@ -85,7 +108,7 @@ test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
         path.join(previous, 'config.local.json'),
         JSON.stringify({ wow: 'fixture-wow' }),
       );
-      const executable = process.env.WISP_TEST_ENGINE_EXECUTABLE!;
+      const executable = packagedEngine();
       const env = {
         ...process.env,
         WISP_DATA_DIR: destination,
@@ -96,7 +119,7 @@ test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
         windowsHide: true,
         timeout: 30000,
       });
-      expect(JSON.parse(selfTest.stdout).sqlite).toBe(true);
+      expect(JSON.parse(selfTest.stdout)).toMatchObject({ sqlite: true, agent: true });
       await exec(executable, ['scripts/migrate-desktop.ts', previous], {
         env,
         windowsHide: true,
@@ -106,17 +129,25 @@ test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
         readOnly: true,
       });
       try {
-        expect(db.prepare('SELECT count(*) AS n FROM __drizzle_migrations').get()!.n).toBe(1);
-        expect(db.prepare('SELECT text FROM messages').get()!.text).toBe(chat.messages[0].text);
+        expect(db.prepare('SELECT count(*) AS n FROM __drizzle_migrations').get()).toMatchObject({
+          n: (await readdir(migrationsFolder)).length,
+        });
+        expect(db.prepare('SELECT text FROM messages').get()).toMatchObject({
+          text: chat.messages[0]?.text,
+        });
         expect(
           db
-            .prepare('SELECT eve_id FROM chat_instance_state WHERE instance_id = ?')
-            .get(conversationInstanceId(path.join(destination, 'runtime')))!.eve_id,
-        ).toBeNull();
-        expect(db.prepare('SELECT title FROM routines').get()!.title).toBe('Review');
-        expect(db.prepare('SELECT summary FROM routine_runs').get()!.summary).toBe('Keep history');
-        expect(db.prepare('SELECT title FROM panels').get()!.title).toBe('Goal');
-        expect(db.prepare('SELECT text FROM memory_entries').get()!.text).toBe('Keep plan');
+            .prepare('SELECT agent_session FROM chat_instance_state WHERE instance_id = ?')
+            .get(conversationInstanceId(path.join(destination, 'runtime'))),
+        ).toMatchObject({ agent_session: null });
+        expect(db.prepare('SELECT title FROM routines').get()).toMatchObject({ title: 'Review' });
+        expect(db.prepare('SELECT summary FROM routine_runs').get()).toMatchObject({
+          summary: 'Keep history',
+        });
+        expect(db.prepare('SELECT title FROM panels').get()).toMatchObject({ title: 'Goal' });
+        expect(db.prepare('SELECT text FROM memory_entries').get()).toMatchObject({
+          text: 'Keep plan',
+        });
         for (const [name, content] of Object.entries(productSources)) {
           expect(await readFile(path.join(previous, 'runtime', name), 'utf8')).toBe(content);
           const digest = createHash('sha256').update(content).digest('hex');
@@ -132,11 +163,11 @@ test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
           ).toBe(content);
         }
         expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-        const original = new DatabaseSync(source.file, { readOnly: true });
+        const original = new DatabaseSync(sourceFile, { readOnly: true });
         try {
-          expect(original.prepare('SELECT eve_id FROM chat_instance_state').get()!.eve_id).toBe(
-            'old-session',
-          );
+          expect(
+            original.prepare('SELECT agent_session FROM chat_instance_state').get(),
+          ).toMatchObject({ agent_session: 'old-session' });
         } finally {
           original.close();
         }
@@ -144,19 +175,19 @@ test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
         db.close();
       }
     } finally {
-      await source.close();
+      await source.dispose();
       await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     }
   },
 );
-test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
+test.runIf(Boolean(engineExecutable))(
   'packaged install and migration forward their positional folder arguments',
   { timeout: 60_000 },
   async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'wisp-cli-args-'));
     try {
       const engine = path.join(root, 'wisp-engine.exe');
-      await copyFile(process.env.WISP_TEST_ENGINE_EXECUTABLE!, engine);
+      await copyFile(packagedEngine(), engine);
       const wow = path.join(root, 'fake WoW client');
       const data = path.join(root, 'installed data');
       const addon = path.join(root, 'addon/WispAI');
@@ -190,7 +221,15 @@ test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
         path.join(previous, 'config.local.json'),
         JSON.stringify({ wow, model: 'offline-fixture' }),
       );
-      const chats = [{ id: 'fixture', eveId: 'old-session', status: 'working', messages: [] }];
+      const chats = [
+        {
+          id: 'fixture',
+          eveId: 'eve-session',
+          agentSession: 'old-session',
+          status: 'working',
+          messages: [],
+        },
+      ];
       await writeFile(path.join(previous, 'runtime/chats.json'), JSON.stringify(chats));
       await exec(engine, ['scripts/migrate-desktop.ts', previous], {
         cwd: root,
@@ -213,14 +252,14 @@ test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
     }
   },
 );
-test.runIf(Boolean(process.env.WISP_TEST_ENGINE_EXECUTABLE))(
+test.runIf(Boolean(engineExecutable))(
   'packaged npm runs a local MCP executable without installing Node or extracting npm',
   { timeout: 60_000 },
   async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'wisp-npx-test-'));
     try {
       const engine = path.join(root, 'wisp-engine.exe');
-      await copyFile(process.env.WISP_TEST_ENGINE_EXECUTABLE!, engine);
+      await copyFile(packagedEngine(), engine);
       await mkdir(path.join(root, 'runtime'));
       await copyFile(process.execPath, path.join(root, 'runtime/node.exe'));
       const fixture = path.join(root, 'fixture');

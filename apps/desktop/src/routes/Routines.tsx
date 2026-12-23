@@ -1,10 +1,10 @@
 import { characterLabel } from '@wisp/protocol/character-key';
 import { describeRoutineTrigger } from '@wisp/protocol/routines';
-import { bridge, call } from '../api';
 import { ActionProgress } from '../components/ui/ActionProgress';
 import DataState from '../components/ui/DataState';
 import { Button, Card } from '../components/ui/Controls';
-import { useDesktop } from '../use-desktop';
+import { withDesktopSession } from '../desktop-controller';
+import { useDesktop, useDesktopRun } from '../use-desktop';
 
 export default function Routines() {
   const app = useDesktop((state) => ({
@@ -12,9 +12,9 @@ export default function Routines() {
     status: state.status,
     busyTarget: state.busyTarget,
     busy: state.busy,
-    work: state.actions.work,
     setConfirmation: state.actions.setConfirmation,
   }));
+  const runEffect = useDesktopRun();
   if (app.loading || !app.status) return <DataState />;
   const { routines, routineRuns, gameConnected, characters } = app.status;
 
@@ -49,20 +49,22 @@ export default function Routines() {
                 <Button
                   disabled={!!app.busy}
                   onClick={() =>
-                    app.work(
-                      'Updating routine',
-                      () =>
-                        call(
-                          bridge.routines.action.$post({
-                            json: {
-                              characterKey,
-                              id,
-                              operation: routine.enabled ? 'pause' : 'resume',
-                            },
-                          }),
+                    void runEffect(
+                      withDesktopSession((session) =>
+                        session.write(
+                          'Updating routine',
+                          (client) =>
+                            client.routines.action({
+                              payload: {
+                                characterKey,
+                                id,
+                                operation: routine.enabled ? 'pause' : 'resume',
+                              },
+                            }),
+                          'Routine updated.',
+                          target,
                         ),
-                      'Routine updated.',
-                      target,
+                      ),
                     )
                   }
                 >
@@ -75,18 +77,17 @@ export default function Routines() {
                   onClick={() =>
                     app.setConfirmation({
                       label: `Delete “${routine.title}”?`,
-                      run: () =>
-                        app.work(
+                      action: withDesktopSession((session) =>
+                        session.write(
                           'Deleting routine',
-                          () =>
-                            call(
-                              bridge.routines.action.$post({
-                                json: { characterKey, id, operation: 'remove' },
-                              }),
-                            ),
+                          (client) =>
+                            client.routines.action({
+                              payload: { characterKey, id, operation: 'remove' },
+                            }),
                           'Routine deleted.',
                           target,
                         ),
+                      ),
                     })
                   }
                 >
@@ -118,11 +119,15 @@ export default function Routines() {
                     <Button
                       disabled={!!app.busy || !gameConnected}
                       onClick={() =>
-                        app.work(
-                          'Opening run',
-                          () => call(bridge.routines.open.$post({ json: { id: run.id } })),
-                          'Conversation selected in WoW. Open /wisp to continue.',
-                          target,
+                        void runEffect(
+                          withDesktopSession((session) =>
+                            session.write(
+                              'Opening run',
+                              (client) => client.routines.open({ payload: { id: run.id } }),
+                              'Conversation selected in WoW. Open /wisp to continue.',
+                              target,
+                            ),
+                          ),
                         )
                       }
                     >

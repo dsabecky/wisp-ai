@@ -1,10 +1,9 @@
 import { useNavigate } from 'react-router';
-import { bridge, call } from '../../api';
 import { ActionProgress } from '../ui/ActionProgress';
 import Icon from '../ui/Icon';
 import { Badge, Button, Card } from '../ui/Controls';
-import { desktopLocked, grokSignInUnavailable } from '../../desktop-controller';
-import { useDesktop, useDesktopActions } from '../../use-desktop';
+import { desktopLocked, grokSignInUnavailable, withDesktopSession } from '../../desktop-controller';
+import { useDesktop, useDesktopActions, useDesktopRun } from '../../use-desktop';
 
 export default function GrokConnection() {
   const app = useDesktop((state) => ({
@@ -13,7 +12,8 @@ export default function GrokConnection() {
     busy: state.busy,
     locked: desktopLocked(state),
   }));
-  const { signInGrok, work, setConfirmation } = useDesktopActions();
+  const { signInGrok, setConfirmation } = useDesktopActions();
+  const run = useDesktopRun();
   const navigate = useNavigate();
   const auth = app.status?.grok;
   const unsupported = !!app.status && !auth;
@@ -44,10 +44,10 @@ export default function GrokConnection() {
         <p className="account-name mt-[24px] text-[14px]! text-[#d1e3dd]!">{auth.account}</p>
       )}
       {pending && app.code && (
-        <p className="mt-[16px] text-[14px]" role="status">
+        <output className="mt-[16px] text-[14px]">
           Confirm this code in your browser:{' '}
           <strong className="tracking-[0.14em]">{app.code}</strong>
-        </p>
+        </output>
       )}
       {auth?.message && <p className="muted text-muted text-[13px]">{auth.message}</p>}
       {!app.status && (
@@ -63,7 +63,9 @@ export default function GrokConnection() {
           <ActionProgress label={app.busy === 'Opening sign-in' ? app.busy : ''} />
           <Button
             intent={connected ? 'default' : 'primary'}
-            onClick={() => void signInGrok()}
+            onClick={() => {
+              void signInGrok();
+            }}
             disabled={app.locked || !app.status}
           >
             {app.busy === 'Opening sign-in'
@@ -76,7 +78,11 @@ export default function GrokConnection() {
           {pending && (
             <Button
               onClick={() =>
-                work('Cancelling sign-in', () => call(bridge.grok.cancel.$post()), null)
+                void run(
+                  withDesktopSession((session) =>
+                    session.write('Cancelling sign-in', (client) => client.grok.cancel()),
+                  ),
+                )
               }
               disabled={!!app.busy}
             >
@@ -92,12 +98,13 @@ export default function GrokConnection() {
                 setConfirmation({
                   label:
                     'Disconnect this AI connection? Your chats and memory will stay on this computer.',
-                  run: () =>
-                    work(
+                  action: withDesktopSession((session) =>
+                    session.write(
                       'Disconnecting',
-                      () => call(bridge.grok.disconnect.$post()),
+                      (client) => client.grok.disconnect(),
                       'Connection disconnected.',
                     ),
+                  ),
                 })
               }
             >

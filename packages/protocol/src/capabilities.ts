@@ -1,63 +1,17 @@
-import { z } from 'zod';
+import { Schema, Struct } from 'effect';
 import type { FeatureFlag } from './features.js';
-export const capabilitySchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  group: z.enum(['core', 'integrations', 'memory']),
-  kind: z.enum(['game', 'addon', 'source', 'service', 'mcp']).optional(),
-  toolName: z.string().optional(),
-  description: z.string(),
-  parent: z.string().optional(),
-  defaultEnabled: z.boolean().optional(),
+export const capabilitySchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  group: Schema.Literals(['core', 'integrations', 'memory']),
+  kind: Schema.optional(Schema.Literals(['game', 'addon', 'source', 'service', 'mcp'])),
+  toolName: Schema.optional(Schema.String),
+  description: Schema.String,
+  parent: Schema.optional(Schema.String),
+  defaultEnabled: Schema.optional(Schema.Boolean),
 });
-export type Capability = z.infer<typeof capabilitySchema>;
-export const everlootTools = [
-  'search_knowledge',
-  'item_page',
-  'npc_page',
-  'object_page',
-  'quest_page',
-  'vendor_page',
-  'world_map_near',
-  'entity_relations',
-  'item_categories',
-  'talent_tree',
-  'talent_plan',
-  'class_races',
-  'profession_path',
-  'recipe_thresholds',
-  'market_value',
-  'auction_history',
-  'coverage',
-  'recent_changes',
-];
-const everlootDescriptions: Record<string, [string, string]> = {
-  search_knowledge: ['Search Everloot', 'Search Forever game information.'],
-  item_page: ['Item details', 'Look up an item in Everloot.'],
-  npc_page: ['NPC details', 'Look up an NPC in Everloot.'],
-  object_page: ['Object details', 'Look up a world object in Everloot.'],
-  quest_page: ['Quest details', 'Look up a quest in Everloot.'],
-  vendor_page: ['Vendor details', 'Look up a vendor and their stock.'],
-  world_map_near: ['Nearby locations', 'Find locations near a point on the map.'],
-  entity_relations: [
-    'Related game data',
-    'Find connections between items, NPCs, objects and quests.',
-  ],
-  item_categories: ['Item categories', 'Browse categories of items.'],
-  talent_tree: ['Talent trees', 'Look up a class’s talent trees.'],
-  talent_plan: ['Talent plans', 'Look up talent build information.'],
-  class_races: ['Classes and races', 'Look up which races can play a class.'],
-  profession_path: ['Profession leveling', 'Look up progression information for a profession.'],
-  recipe_thresholds: [
-    'Recipe skill levels',
-    'Look up the skill levels at which recipes change difficulty.',
-  ],
-  market_value: ['Market prices', 'Look up recorded market prices.'],
-  auction_history: ['Auction history', 'Look up past auction observations.'],
-  coverage: ['Data coverage', 'Check which game data Everloot has.'],
-  recent_changes: ['Game updates', 'Look up recent Forever changes.'],
-};
-export const toolDescriptions: Record<string, [string, string]> = {
+export type Capability = typeof capabilitySchema.Type;
+export const toolDescriptions = {
   manage_routine: [
     'Routines',
     'Create and manage character routines triggered by game events or intervals.',
@@ -145,6 +99,10 @@ export const toolDescriptions: Record<string, [string, string]> = {
   compare_items: ['Compare equipment', 'Compare item stats with current equipment.'],
   search_armor: ['Search armor', 'List armor and jewelry for a slot that fits your level.'],
   item_sources: ['Find item sources', 'Read where items come from and their last auction price.'],
+  dungeon_loot: [
+    'Dungeon loot',
+    'Read what each dungeon and raid boss drops, with drop chances, compared with your equipment.',
+  ],
   search_weapons: ['Search weapons', 'List weapons, shields and off-hands that fit your level.'],
   query_resources: ['Read resources', 'Read money, bag contents, free space and skill ranks.'],
   inspect_auctions: [
@@ -177,7 +135,9 @@ export const toolDescriptions: Record<string, [string, string]> = {
   ],
   web_fetch: ['Read web pages', 'Open a public HTTPS URL and read its content without a browser.'],
   set_conversation_title: ['Conversation titles', 'Name conversations based on what you discuss.'],
-};
+} satisfies Record<string, [string, string]>;
+/** The name of a tool Wisp registers, as `toolDescriptions` lists it. */
+export type ToolName = keyof typeof toolDescriptions;
 
 export const coreCapabilities: Capability[] = [
   {
@@ -287,18 +247,20 @@ export function publicToolName(name: string): string {
   }
   return toolIntegration(name) + '__' + name;
 }
-export const capabilityViewSchema = capabilitySchema.extend({
-  enabled: z.boolean(),
-  effective: z.boolean(),
-  available: z.boolean(),
-  status: z.string(),
-  reason: z.string().optional(),
-  version: z.string().optional(),
-});
-export type CapabilityView = z.infer<typeof capabilityViewSchema>;
+export const capabilityViewSchema = capabilitySchema.mapFields(
+  Struct.assign({
+    enabled: Schema.Boolean,
+    effective: Schema.Boolean,
+    available: Schema.Boolean,
+    status: Schema.String,
+    reason: Schema.optional(Schema.String),
+    version: Schema.optional(Schema.String),
+  }),
+);
+export type CapabilityView = typeof capabilityViewSchema.Type;
 /**
  * Tools that exist only while a feature flag is on, keyed by their
- * `toolDescriptions` name. With the flag off, the bridge leaves the tool out of
+ * `toolDescriptions` name. With the flag off, the server leaves the tool out of
  * every capability list and tells the agent it is disabled.
  */
 export const toolFeatures: Readonly<Record<string, FeatureFlag>> = {};
@@ -334,26 +296,11 @@ export function defaultCapabilities(): Capability[] {
       description:
         'Remember the guide and goals you’re following with this character. Turning this off keeps your saved notes.',
     },
-    {
-      id: 'mcp:everloot',
-      name: 'Everloot',
-      group: 'integrations',
-      kind: 'mcp',
-      description: 'Look up Forever drops, vendors, professions and market history.',
-    },
-    ...everlootTools.map((name) => ({
-      id: 'mcp_tool:everloot:' + name,
-      name: everlootDescriptions[name][0],
-      toolName: name,
-      group: 'integrations' as const,
-      parent: 'mcp:everloot',
-      description: everlootDescriptions[name][1],
-    })),
   ];
 }
 
 // Compact, authoritative availability for this turn; never addon descriptions or instructions.
-export function integrationContext(entries: CapabilityView[]) {
+export function integrationContext(entries: readonly CapabilityView[]) {
   return entries
     .filter((entry) => entry.group === 'integrations' && !entry.parent)
     .map((entry) => ({

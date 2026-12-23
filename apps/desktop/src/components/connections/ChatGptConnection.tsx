@@ -1,11 +1,11 @@
 import { useForm, useSelector } from '@tanstack/react-form';
+import { Effect, Option } from 'effect';
 import { useNavigate } from 'react-router';
-import { bridge, call } from '../../api';
 import { ActionProgress } from '../ui/ActionProgress';
 import Icon from '../ui/Icon';
 import { Badge, Button, Card, Select } from '../ui/Controls';
-import { desktopLocked } from '../../desktop-controller';
-import { useDesktop, useDesktopActions } from '../../use-desktop';
+import { desktopLocked, withDesktopSession } from '../../desktop-controller';
+import { useDesktop, useDesktopActions, useDesktopRun } from '../../use-desktop';
 
 const defaultValues: { account: string | null } = { account: null };
 
@@ -16,22 +16,30 @@ export default function ChatGptConnection() {
     busyTarget: state.busyTarget,
     locked: desktopLocked(state),
   }));
-  const { signIn, work, setConfirmation } = useDesktopActions();
+  const { signIn, setConfirmation } = useDesktopActions();
+  const run = useDesktopRun();
   const navigate = useNavigate();
   const auth = app.status?.auth;
   const activeAccount = auth?.activeId || '';
   const accountForm = useForm({
     defaultValues,
-    onSubmit: async ({ value, formApi }) => {
+    onSubmit: ({ value, formApi }) => {
       const profileId = value.account;
       if (!profileId || !auth?.profiles.some(({ id }) => id === profileId)) return;
-      const saved = await work(
-        'Switching account',
-        () => call(bridge.auth.select.$post({ json: { profileId } })),
-        undefined,
-        'accounts',
+      return run(
+        withDesktopSession((session) =>
+          session.write(
+            'Switching account',
+            (client) => client.auth.select({ payload: { profileId } }),
+            undefined,
+            'accounts',
+          ),
+        ).pipe(
+          Effect.flatMap((saved) =>
+            Option.isSome(saved) ? Effect.sync(() => formApi.reset()) : Effect.void,
+          ),
+        ),
       );
-      if (saved) formApi.reset();
     },
   });
   const draft = useSelector(accountForm.store, (state) => state.values.account);
@@ -92,7 +100,13 @@ export default function ChatGptConnection() {
         )}
         {authorizationPending && (
           <Button
-            onClick={() => work('Cancelling sign-in', () => call(bridge.auth.cancel.$post()))}
+            onClick={() =>
+              void run(
+                withDesktopSession((session) =>
+                  session.write('Cancelling sign-in', (client) => client.auth.cancel()),
+                ),
+              )
+            }
             disabled={!!app.busy}
           >
             Cancel sign-in
@@ -107,12 +121,13 @@ export default function ChatGptConnection() {
               setConfirmation({
                 label:
                   'Disconnect this AI connection? Your chats and memory will stay on this computer.',
-                run: () =>
-                  work(
+                action: withDesktopSession((session) =>
+                  session.write(
                     'Disconnecting',
-                    () => call(bridge.auth.disconnect.$post()),
+                    (client) => client.auth.disconnect(),
                     'Connection disconnected.',
                   ),
+                ),
               })
             }
           >

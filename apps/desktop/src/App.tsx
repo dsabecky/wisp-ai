@@ -8,7 +8,7 @@ import {
   useNavigate,
 } from 'react-router';
 import { RouterProvider } from 'react-router/dom';
-import { desktop, native } from './api';
+import { native } from './api';
 import DesktopSidebar from './components/DesktopSidebar';
 import WindowTitleBar from './components/WindowTitleBar';
 import ConfirmationDialog from './components/ui/ConfirmationDialog';
@@ -38,11 +38,25 @@ type DesktopRouteHandle = DesktopPage & {
   back?: { path: string; title: string };
 };
 
+function isDesktopRouteHandle(handle: unknown): handle is DesktopRouteHandle {
+  return (
+    typeof handle === 'object' &&
+    handle !== null &&
+    'name' in handle &&
+    typeof handle.name === 'string' &&
+    'title' in handle &&
+    typeof handle.title === 'string' &&
+    'path' in handle &&
+    typeof handle.path === 'string'
+  );
+}
+
 function DesktopShell() {
   const app = useDesktop((state) => ({
     info: state.info,
     setBusy: state.actions.setBusy,
     setAppUpdate: state.actions.setAppUpdate,
+    reportScreen: state.actions.reportScreen,
     busy: state.busy,
     clearFeedback: state.actions.clearFeedback,
     failed: state.failed,
@@ -53,28 +67,22 @@ function DesktopShell() {
   const navigate = useNavigate();
   const { search } = useLocation();
   const match = useMatches().at(-1);
-  const page: DesktopRouteHandle =
-    (match?.handle as DesktopRouteHandle | undefined) ?? desktopPages[0];
+  const page: DesktopRouteHandle = isDesktopRouteHandle(match?.handle)
+    ? match.handle
+    : desktopPages[0];
   const fixedHeight = match?.id === integrationsPage.name;
   const { busy, clearFeedback, failed, feedback, loading } = app;
   const readiness = useDesktop(desktopReadiness);
-  // An automatic update restarts the bridge, so it waits until nothing uses it.
-  // Whether WoW is open comes from the process list (see Updates), not the bridge.
+  // An automatic update restarts the server, so it waits until nothing uses it.
+  // Whether WoW is open comes from the process list (see Updates), not the server.
   const idle = useDesktop((state) => !desktopActive(state));
   useAppShortcuts(!loading && !app.onboarding);
   useNativeNotifications(busy ? '' : feedback, failed, readiness);
 
+  const { reportScreen } = app;
   useEffect(() => {
-    if (native && !loading && !app.onboarding) {
-      void desktop('telemetry_screen', { screen: page.name }).catch(() => {});
-    }
-  }, [app.onboarding, loading, page.name]);
-
-  useEffect(() => {
-    if (!feedback || busy) return;
-    const timer = setTimeout(clearFeedback, failed ? 10000 : 5000);
-    return () => clearTimeout(timer);
-  }, [busy, clearFeedback, failed, feedback]);
+    if (native && !loading && !app.onboarding) reportScreen(page.name);
+  }, [app.onboarding, loading, page.name, reportScreen]);
 
   return (
     <>

@@ -1,6 +1,5 @@
-import { test, expect } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { assert, test, expect } from 'vitest';
+import { Result } from 'effect';
 import { crc32 } from 'node:zlib';
 import {
   DOWNLINK_HELPERS,
@@ -10,20 +9,13 @@ import {
   LAST,
   encodeFrame,
   decodeFrame,
-} from '../../packages/protocol/src/mailbox.ts';
-
-const require = createRequire(import.meta.url);
-const { lua, lauxlib, lualib, to_luastring, to_jsstring } = require('fengari');
+} from '@wisp/wow-bridge/mailbox';
+import { createLuaRuntime, publishFrame } from './lua-runtime.ts';
 
 function transportHarness(start = true, beforeLoad = '') {
-  const L = lauxlib.luaL_newstate();
-  lualib.luaL_openlibs(L);
-  const run = (source: string) => {
-    if (lauxlib.luaL_dostring(L, to_luastring(source)) !== lua.LUA_OK) {
-      throw Error(to_jsstring(lua.lua_tolstring(L, -1)));
-    }
-  };
-  run(readFileSync('addon/tests/fixtures/transport.lua', 'utf8'));
+  const runtime = createLuaRuntime();
+  const { run } = runtime;
+  runtime.runFile('addon/tests/fixtures/transport.lua');
   run(`
 bit={bxor=function(a,b)return a~b end,band=function(a,b)return a&b end,rshift=function(a,b)return a>>b end}
 playerGuid=nil
@@ -68,9 +60,7 @@ ns.Core.Log=function(text)logs[#logs+1]=tostring(text)end
 `);
   run(beforeLoad);
   for (const name of ['Namespace.lua', 'Shared/Numbers.lua', 'Transport/Transport.lua']) {
-    run(
-      `assert(load(${JSON.stringify(readFileSync('addon/WispAI/' + name, 'utf8'))}))('WispAI',ns)`,
-    );
+    runtime.loadAddonFile(name);
   }
   const activate = () =>
     run(
@@ -84,26 +74,25 @@ ns.Core.Log=function(text)logs[#logs+1]=tostring(text)end
     activate,
     control: (revision: number, generation = 0xfedcba98, mutate?: (frame: Buffer) => void) => {
       const payload = JSON.stringify({ r: revision });
-      const frame = encodeFrame({
-        kind: DOWNLINK_KIND,
-        flags: FIRST | LAST,
-        generation,
-        sequence: revision & 65535,
-        payload: Buffer.from(payload),
-      });
-      mutate?.(frame);
-      run(
-        `decodeMap[${JSON.stringify(payload)}]=${revision};` +
-          DOWNLINK_HELPERS.map(
-            (name, index) => `disk['${name}']=${Boolean(frame[index >> 3] & (1 << (index % 8)))}`,
-          ).join(';'),
+      const frame = Result.getOrThrow(
+        encodeFrame({
+          kind: DOWNLINK_KIND,
+          flags: FIRST | LAST,
+          generation,
+          sequence: revision & 65535,
+          payload: Buffer.from(payload),
+        }),
       );
+      mutate?.(frame);
+      runtime.globalTable('decodeMap').set(payload, revision);
+      publishFrame(runtime, frame, DOWNLINK_HELPERS);
     },
-    saved: () => {
-      lua.lua_getglobal(L, to_luastring('lastSavedUplink'));
-      const result = Buffer.from(lua.lua_tolstring(L, -1));
-      lua.lua_pop(L, 1);
-      return result;
+    saved: () => runtime.getGlobalBytes('lastSavedUplink'),
+    /** The uplink frame the game last saved. */
+    savedFrame: () => {
+      const frame = decodeFrame(runtime.getGlobalBytes('lastSavedUplink'));
+      assert(frame, 'the last saved uplink must be a valid frame');
+      return frame;
     },
   };
 }
@@ -152,6 +141,23 @@ assert(next(timers)==nil and saves==0 and resets==0 and loads==0)
   expect(decodeFrame(h.saved())?.kind).toBe(UPLINK_KIND);
 });
 
+test('a start that waits for the character GUID retries on its own', () => {
+  const h = transportHarness(false);
+  h.run(`
+ns.Transport.Send({type='hello'})
+assert(ns.Transport.StartTransport()==false and ns.Transport.StartTransport()==false)
+assert(#delayed==1 and delayed[1].seconds==1,'one pending retry at a time')
+local retry=table.remove(delayed,1)
+retry.fn()
+assert(#delayed==1 and next(timers)==nil,'still waiting reschedules the retry')
+playerGuid='Player-Test-GUID'
+table.remove(delayed,1).fn()
+assert(#delayed==0 and timers[.04],'the retry starts the transport')
+now=.04;timers[.04]();assert(saves==1 and ns.transportStats.error==nil and #logs==1)
+`);
+  expect(decodeFrame(h.saved())?.kind).toBe(UPLINK_KIND);
+});
+
 test('missing helper files require desktop setup even before the character is ready', () => {
   const h = transportHarness(false);
   h.run(`
@@ -170,7 +176,7 @@ test('missing, corrupt, zero-generation and noncanonical readiness consume no bu
   h.run("ns.Transport.Send({type='hello'});timers[.04]()");
   h.run('for i=1,100 do now=now+.1;timers[.1]()end;assert(loads==0 and resets>50 and #logs==0)');
   h.control(1, 17, (frame) => {
-    frame[15] ^= 1;
+    frame.writeUInt8(frame.readUInt8(15) ^ 1, 15);
   });
   h.run('now=now+1;timers[.1]();assert(loads==0)');
   h.control(1, 17, (frame) => {
@@ -292,7 +298,7 @@ test('a retired host generation cannot consume a slot during the new host sessio
   h.run('nextRev=3;now=3;timers[.1]();assert(loads==2 and ns.rev==2 and #logs==0)');
 });
 
-test('a retried background packet renews hello without taking the bridge from another window', () => {
+test('a retried background packet renews hello without taking the server from another window', () => {
   const h = transportHarness();
   h.run(`
 C_EncodingUtil.SerializeJSON=function(packet)
@@ -306,7 +312,7 @@ local before=#packets
 now=6;timers[2]()
 local hello=packets[before+1]
 assert(hello.type=='hello' and hello.heartbeat==true)
-assert(hello.takeover==nil,'routine ticks and quest syncs never take the bridge')
+assert(hello.takeover==nil,'routine ticks and quest syncs never take the server')
 `);
 });
 
@@ -328,21 +334,21 @@ end
 now=6;timers[2]()
 assert(captures==1 and #packets==3)
 assert(packets[2].type=='hello' and packets[2].heartbeat==true)
-assert(packets[2].takeover==true,'a retried player message may take the bridge from another game window')
+assert(packets[2].takeover==true,'a retried player message may take the server from another game window')
 assert(packets[2].context.characterRevision==12 and packets[2].context.questRevision==13)
 assert(packets[3].type=='say' and packets[3].seq==packets[1].seq)
 assert(packets[3].messageId=='retry-me' and packets[3].session==packets[1].session)
 `);
-  const original = decodeFrame(h.saved())!;
+  const original = h.savedFrame();
   expect(original.payload.toString()).toBe('say');
   h.run('now=6.04;timers[.04]();assert(#logs==0)');
-  const handshake = decodeFrame(h.saved())!;
+  const handshake = h.savedFrame();
   expect(handshake.payload.toString()).toBe('hello');
   h.run('now=6.08;timers[.04]();assert(#logs==0)');
-  expect(decodeFrame(h.saved())!.payload.toString()).toBe('hello');
+  expect(h.savedFrame().payload.toString()).toBe('hello');
   // The retry waits for the read window after the handshake.
   h.run('now=6.34;timers[.04]();assert(#logs==0)');
-  const retry = decodeFrame(h.saved())!;
+  const retry = h.savedFrame();
   expect(retry.payload.toString()).toBe('say');
   expect(retry.sequence).not.toBe(original.sequence);
   expect(handshake.sequence).not.toBe(retry.sequence);
@@ -446,7 +452,7 @@ function times(kind)
 end
 `;
 
-test('a bridge that is still answering gets retries with growing gaps and no renewed hello', () => {
+test('a server that is still answering gets retries with growing gaps and no renewed hello', () => {
   const h = transportHarness();
   h.run(`${retryHelpers}
 ns.Transport.Send({type='say',chat='chat',messageId='lost',text='hello'})
@@ -457,7 +463,7 @@ for tick=1,40 do
  timers[2]()
  drain()
 end
-assert(#times('hello')==0,'a bridge that sends snapshots knows this session')
+assert(#times('hello')==0,'a server that sends snapshots knows this session')
 local at=times('lost')
 assert(#at==5,'retries back off instead of repeating every five seconds: '..#at)
 for index=3,#at do
@@ -467,7 +473,7 @@ assert(at[#at]-at[#at-1]>=30 and at[#at]-at[#at-1]<=34,'the gap stops growing at
 `);
 });
 
-test('a silent bridge gets one renewed hello at a time, with every unacknowledged packet behind it', () => {
+test('a silent server gets one renewed hello at a time, with every unacknowledged packet behind it', () => {
   const h = transportHarness();
   h.run(`${retryHelpers}
 ns.Transport.Send({type='say',chat='chat',messageId='m',text='hello'})

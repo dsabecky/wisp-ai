@@ -1,19 +1,42 @@
 import { Channel } from '@tauri-apps/api/core';
-import { createStore } from 'zustand/vanilla';
 import {
-  desktop,
-  native,
-  bridge,
-  call,
-  type DesktopInfo,
-  type Mcp,
-  type Model,
-  type Panel,
-  type Status,
-} from './api';
-import { startBridgeLifecycle } from './bridge-lifecycle';
+  Cause,
+  Clock,
+  Context,
+  Effect,
+  Exit,
+  Fiber,
+  FiberHandle,
+  FiberSet,
+  Layer,
+  ManagedRuntime,
+  Option,
+  Queue,
+  Ref,
+  Result,
+  Semaphore,
+  Stream,
+} from 'effect';
+import { constVoid } from 'effect/Function';
+import { createStore } from 'zustand/vanilla';
+import { native, type DesktopInfo, type Mcp, type Model, type Panel, type Status } from './api';
+import { mcpSetup } from '@wisp/protocol/mcp-setup';
+import { layer as serverLayer, Server } from './api/server';
+import type { ServerClient } from './api/server';
+import type { ServerFailure } from './api/calls';
+import {
+  serverCallWith,
+  entered,
+  failureMessage,
+  nativeCall,
+  rejection,
+  type DesktopCallError,
+} from './api/calls';
+import { expireFeedback } from './feedback-expiry';
+import * as ServerLifecycle from './server-lifecycle';
 
-type Confirmation = { label: string; run: () => Promise<unknown> };
+/** A destructive action the player confirms first; the dialog runs `action` with `run`. */
+type Confirmation = { label: string; action: Effect.Effect<unknown, never, DesktopSession> };
 type DesktopState = {
   status: Status | null;
   info: DesktopInfo | null;
@@ -37,24 +60,42 @@ type DesktopState = {
   onboarding: boolean;
   /** The automatic addon update after an app update is running. */
   addonUpdating: boolean;
+  /** "Start with Windows", as the host reports it. */
+  startup: NativeSetting;
+  /** Usage analytics, as the host reports it. */
+  telemetry: NativeSetting;
 };
+
+/** A switch the native host keeps, such as starting with Windows. */
+export type NativeSetting = {
+  /** What the host reported; null until it has. */
+  readonly enabled: boolean | null;
+  /** The value being saved, while the host saves it. */
+  readonly pending: boolean | null;
+  /** Why reading or saving it failed, for the player. */
+  readonly error: string;
+};
+type NativeSettingName = 'startup' | 'telemetry';
+
+const unreadSetting: NativeSetting = { enabled: null, pending: null, error: '' };
 
 const onboardingKey = 'wisp:onboarding:v1';
 
-/** Shown when this webview is attached to a bridge that has no Grok account route. */
+/** Shown when this webview is attached to a server that has no Grok account route. */
 export const grokSignInUnavailable =
   'Grok sign-in needs the current Wisp service. Quit Wisp and open it again, or use an xAI API key.';
 
-function resumeOnboarding(configured: boolean) {
-  try {
+/** Whether setup still has to finish; webview storage can be unavailable. */
+const resumeOnboarding = (configured: boolean) =>
+  Effect.try(() => {
     const saved = localStorage.getItem(onboardingKey);
     const pending = saved === 'pending' || (!configured && saved !== 'complete');
     if (pending) localStorage.setItem(onboardingKey, 'pending');
     return pending;
-  } catch {
-    return !configured;
-  }
-}
+  }).pipe(Effect.orElseSucceed(() => !configured));
+
+/** Remembers setup as done; it can still finish when webview storage is unavailable. */
+const completeOnboarding = () => Result.try(() => localStorage.setItem(onboardingKey, 'complete'));
 
 const initialState: DesktopState = {
   status: null,
@@ -77,6 +118,8 @@ const initialState: DesktopState = {
   grokCode: '',
   onboarding: false,
   addonUpdating: false,
+  startup: unreadSetting,
+  telemetry: unreadSetting,
 };
 
 export const desktopConnected = ({ status }: DesktopState) =>
@@ -108,45 +151,82 @@ export function desktopReadiness(
   return status.gameConnected ? 'ready' : 'waiting';
 }
 
-function createDesktopSession() {
-  const getState = (): DesktopState => desktopStore.getState();
-  let disposed = false;
-  let refreshInFlight: Promise<void> | undefined;
-  let loadedAccount = '';
-  let startupDeadline = 0;
-  let stopBridgeLifecycle: (() => void) | undefined;
-  let appUpdate: string | null = null;
-  let appUpdateSync: Promise<void> | undefined;
+/** The store's state when a session Effect reads it. */
+const current = Effect.sync(() => desktopStore.getState());
 
-  function update(patch: Partial<DesktopState>) {
-    if (!disposed) desktopStore.setState(patch);
-  }
+/** Every state of the store, starting with the current one. */
+const states = Stream.callback<DesktopState>((queue) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      Queue.offerUnsafe(queue, desktopStore.getState());
+      return desktopStore.subscribe((state) => {
+        Queue.offerUnsafe(queue, state);
+      });
+    }),
+    (unsubscribe) => Effect.sync(unsubscribe),
+  ),
+);
 
-  function refresh() {
-    if (!native || disposed) return Promise.resolve();
-    refreshInFlight ??= readStatus().finally(() => {
-      refreshInFlight = undefined;
+/** How long a status read may fail quietly while the server starts. */
+const startupGraceMillis = 15_000;
+
+/**
+ * The desktop session's server and native calls. Its fibers live in the layer's
+ * scope, so disposing the runtime that built it stops them all.
+ */
+const makeSession = (update: (patch: Partial<DesktopState>) => void) => {
+  const set = (patch: Partial<DesktopState>) => Effect.sync(() => update(patch));
+  return Effect.gen(function* () {
+    const serverCall = serverCallWith(yield* Server);
+    const loadedAccount = yield* Ref.make('');
+    const startupDeadline = yield* Ref.make(0);
+    const appUpdate = yield* Ref.make<string | null>(null);
+    const statusReads = yield* FiberHandle.make<void, never>();
+    const statusReadLock = yield* Semaphore.make(1);
+    const appUpdateSyncs = yield* FiberHandle.make<void, never>();
+    const background = yield* FiberSet.make<void, never>();
+    const detached = yield* FiberSet.make();
+    /** Each native setting's read or save in flight; a new read replaces it. */
+    const settingCalls = {
+      startup: yield* FiberHandle.make<void, never>(),
+      telemetry: yield* FiberHandle.make<void, never>(),
+    };
+
+    const loadModels = Effect.gen(function* () {
+      yield* set({ models: [] });
+      const { models } = yield* serverCall((client) => client.models.list());
+      yield* set({ models: [...models], modelsError: '' });
     });
-    return refreshInFlight;
-  }
 
-  async function refreshAfterWrite() {
-    // A read started before the write completed may still contain the old values.
-    await refreshInFlight;
-    await refresh();
-  }
+    /**
+     * Tell the server which app update the game should announce. Status reads
+     * call this too, so a restarted server or a failed send catches up.
+     */
+    const syncAppUpdate = Effect.fn('DesktopSession.syncAppUpdate')(function* (
+      reported: string | null | undefined,
+    ) {
+      const version = yield* Ref.get(appUpdate);
+      if (!native || reported === undefined || reported === version) return;
+      yield* FiberHandle.run(
+        appUpdateSyncs,
+        serverCall((client) => client.appUpdate.report({ payload: { version } })).pipe(
+          Effect.ignore,
+        ),
+        { onlyIfMissing: true },
+      );
+    });
 
-  async function readStatus() {
-    try {
-      const status = await call(bridge.status.$get());
-      if (disposed) return;
-      update({
+    const readStatus = Effect.gen(function* () {
+      const status = yield* serverCall((client) => client.status.read());
+      yield* set({
         status,
         connectionError: '',
         starting: false,
-        ...(status.grok?.status === 'authorizing' ? {} : { grokCode: '' }),
       });
-      syncAppUpdate(status.appUpdate);
+      if (status.grok?.status !== 'authorizing') {
+        yield* set({ grokCode: '' });
+      }
+      yield* syncAppUpdate(status.appUpdate);
       const catalogRevision = JSON.stringify([
         status.auth.activeId,
         status.auth.status,
@@ -156,327 +236,503 @@ function createDesktopSession() {
         status.grok?.revision,
         status.connections,
       ]);
-      if (catalogRevision !== loadedAccount && !desktopLocked(getState())) {
-        loadedAccount = catalogRevision;
-        try {
-          await loadModels();
-        } catch (error) {
-          loadedAccount = '';
-          update({ modelsError: String(error).replace(/^Error: /, '') });
-        }
-      }
-    } catch (error) {
-      loadedAccount = '';
-      const starting = getState().starting && Date.now() < startupDeadline;
-      update({
-        status: null,
-        starting,
-        connectionError: starting ? '' : String(error).replace(/^Error: /, ''),
-      });
-    } finally {
-      update({ loading: false });
-    }
-  }
-
-  /**
-   * Tell the bridge which app update the game should announce. Status reads
-   * call this too, so a restarted bridge or a failed send catches up.
-   */
-  function syncAppUpdate(reported: string | null | undefined) {
-    if (!native || disposed || reported === undefined || reported === appUpdate || appUpdateSync) {
-      return;
-    }
-    appUpdateSync = call(bridge['app-update'].$post({ json: { version: appUpdate } }))
-      .then(
-        () => undefined,
-        () => undefined,
-      )
-      .finally(() => {
-        appUpdateSync = undefined;
-      });
-  }
-
-  async function work(
-    label: string,
-    action: () => Promise<unknown>,
-    success?: string | null,
-    target = '',
-  ) {
-    if (disposed || getState().busy) return false;
-    update({ busy: label, busyTarget: target, failed: false, feedback: '' });
-    try {
-      await action();
-      if (success !== null) update({ feedback: success || getState().feedback || 'Done.' });
-      return true;
-    } catch (error) {
-      update({ failed: true, feedback: String(error).replace(/^Error: /, '') });
-      return false;
-    } finally {
-      update({ busy: '', busyTarget: '' });
-      await refreshAfterWrite();
-    }
-  }
-
-  async function loadModels() {
-    update({ models: [] });
-    const { models } = await call(bridge.auth.models.$get());
-    update({ models, modelsError: '' });
-  }
-
-  /** Resolves false when the sign-in page could not be opened. */
-  async function signInGrok() {
-    // Older bridges omit grok. They also have no /grok/start route.
-    if (!getState().status?.grok) {
-      update({ failed: true, feedback: grokSignInUnavailable });
-      return false;
-    }
-    return work(
-      'Opening sign-in',
-      async () => {
-        const { authorizationUrl, userCode } = await call(bridge.grok.start.$post());
-        update({ grokCode: userCode });
-        await desktop('open_sign_in', { url: authorizationUrl });
-      },
-      'Continue in your browser. Wisp will update when sign-in completes.',
-    );
-  }
-
-  async function signIn(profileId?: string, add = false) {
-    return work(
-      'Opening sign-in',
-      async () => {
-        const { authorizationUrl } = await call(
-          bridge.auth.start.$post({ json: { profileId: profileId || undefined, newAccount: add } }),
+      const locked = desktopLocked(yield* current);
+      if (catalogRevision !== (yield* Ref.get(loadedAccount)) && !locked) {
+        yield* Ref.set(loadedAccount, catalogRevision);
+        yield* loadModels.pipe(
+          Effect.catch((error) =>
+            Ref.set(loadedAccount, '').pipe(
+              Effect.andThen(set({ modelsError: failureMessage(error) })),
+            ),
+          ),
         );
-        await desktop('open_sign_in', { url: authorizationUrl });
-      },
-      'Continue in your browser. Wisp will update when sign-in completes.',
+      }
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          yield* Ref.set(loadedAccount, '');
+          const now = yield* Clock.currentTimeMillis;
+          const starting = (yield* current).starting && now < (yield* Ref.get(startupDeadline));
+          yield* set({
+            status: null,
+            starting,
+            connectionError: starting ? '' : failureMessage(error),
+          });
+        }),
+      ),
+      Effect.ensuring(set({ loading: false })),
     );
-  }
 
-  async function pickFolder() {
-    if (getState().detectingGame) return;
-    const folder = await desktop<string | null>('pick_folder');
-    if (folder) update({ wow: folder });
-  }
-
-  function expectService() {
-    startupDeadline = Date.now() + 15_000;
-    update({ starting: true, connectionError: '' });
-  }
-
-  async function launchBridge() {
-    if (disposed) return;
-    expectService();
-    try {
-      await desktop('start_bridge');
-    } catch (error) {
-      update({ starting: false });
-      throw error;
-    }
-  }
-
-  async function install() {
-    if (getState().detectingGame) return;
-    await work(
-      'Installing addon',
-      async () => {
-        await desktop('install_addon', { wow: getState().wow });
-        update({ info: await desktop<DesktopInfo>('desktop_info') });
-      },
-      'Addon installed. Restart WoW after the first installation; use /reload for updates.',
-      'installation',
-    );
-  }
-
-  async function importPrevious() {
-    const source = await desktop<string | null>('pick_folder');
-    if (!source || disposed) return;
-    await work(
-      'Importing previous installation',
-      async () => {
-        await desktop('import_legacy', { source });
-        expectService();
-        const info = await desktop<DesktopInfo>('desktop_info');
-        loadedAccount = '';
-        update({ info, wow: info.wow || '' });
-      },
-      'Imported chats, memory and protected credentials.',
-    );
-  }
-
-  async function showLogs() {
-    await work(
-      'Reading logs',
-      async () => update({ logs: await desktop<string>('read_logs') }),
-      null,
-    );
-  }
-
-  async function setIntegration(id: string, enabled: boolean) {
-    await work(
-      'Updating integration',
-      () => call(bridge.integrations.set.$post({ json: { id, enabled } })),
-      'Integration updated.',
-      id,
-    );
-  }
-
-  async function setFeature(id: string, enabled: boolean | null) {
-    await work(
-      'Updating experimental feature',
-      () => call(bridge.features.set.$post({ json: { id, enabled } })),
-      'Experimental feature updated.',
-      'feature:' + id,
-    );
-  }
-
-  async function panelAction(panel: Panel, action: 'show' | 'hide' | 'remove') {
-    await work(
-      'Updating panel',
-      () =>
-        call(
-          bridge.panels.action.$post({
-            json: { action, id: panel.id, characterKey: panel.characterKey },
+    /** The status read in flight, or a new one; it runs even if the caller stops waiting. */
+    const startStatusRead = statusReadLock.withPermit(
+      FiberHandle.get(statusReads).pipe(
+        Effect.flatMap(
+          Option.match({
+            onSome: Effect.succeed,
+            onNone: () => FiberHandle.run(statusReads, readStatus),
           }),
         ),
-      'Panel updated.',
-      panel.id,
+      ),
     );
-  }
 
-  function removeMcp(server: Mcp) {
-    update({
-      confirm: {
-        label: `Remove “${server.name}”?`,
-        run: () =>
-          work(
-            'Removing connection',
-            () => call(bridge.mcps.remove.$post({ json: { name: server.name } })),
-            'Connection removed.',
-            'mcp:' + server.name,
-          ),
-      },
+    const refresh = native ? Effect.flatMap(startStatusRead, Fiber.join) : Effect.void;
+
+    // A read started before the write completed may still contain the old values.
+    const refreshAfterWrite = FiberHandle.awaitEmpty(statusReads).pipe(Effect.andThen(refresh));
+
+    /**
+     * Runs a write while the store shows it as busy (`label`, on `target`), then
+     * refreshes the status. Shows `success` (or the action's own feedback, or
+     * "Done.") when it succeeds, nothing when `success` is null, and the failure
+     * when it fails. Succeeds with the action's result, or none when another
+     * write was busy or the action failed.
+     */
+    const work = Effect.fn('DesktopSession.work')(function* <A, R>(
+      label: string,
+      action: Effect.Effect<A, DesktopCallError, R>,
+      success?: string | null,
+      target?: string,
+    ) {
+      if ((yield* current).busy) return Option.none<A>();
+      yield* set({ busy: label, busyTarget: target ?? '', failed: false, feedback: '' });
+      const done = yield* action.pipe(
+        Effect.tap(
+          success === null
+            ? Effect.void
+            : Effect.flatMap(current, ({ feedback }) =>
+                set({ feedback: success || feedback || 'Done.' }),
+              ),
+        ),
+        Effect.map(Option.some),
+        Effect.catch((error) =>
+          set({ failed: true, feedback: failureMessage(error) }).pipe(Effect.as(Option.none<A>())),
+        ),
+        Effect.ensuring(set({ busy: '', busyTarget: '' })),
+      );
+      yield* refreshAfterWrite;
+      return done;
     });
-  }
 
-  async function testMcp(server: Mcp) {
-    await work(
-      'Testing ' + server.name,
-      async () => {
-        const result = await call(bridge.mcps.test.$post({ json: { server } }));
-        update({ feedback: `Connected. ${result.count} tools available.` });
-      },
-      undefined,
-      'mcp:' + server.name,
+    const expectService = Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      yield* Ref.set(startupDeadline, now + startupGraceMillis);
+      yield* set({ starting: true, connectionError: '' });
+    });
+
+    const launchServer = expectService.pipe(
+      Effect.andThen(nativeCall('start_server')),
+      Effect.tapError(() => set({ starting: false })),
+      Effect.asVoid,
     );
+
+    const pickFolder = Effect.gen(function* () {
+      if ((yield* current).detectingGame) return;
+      const folder = yield* nativeCall('pick_folder');
+      if (folder) yield* set({ wow: folder });
+    });
+
+    const searchInstallations = Effect.gen(function* () {
+      const state = yield* current;
+      const { info, detectingGame, wow: previous } = state;
+      if (!native || info?.configured || detectingGame || desktopLocked(state)) return;
+      yield* set({ detectingGame: true, detectionFailed: false, feedback: '', failed: false });
+      const folders = new Set<string>();
+      const addFolder = (folder: string) => {
+        if (!desktopStore.getState().info?.configured) folders.add(folder);
+      };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const onFound = new Channel<string>();
+          onFound.onmessage = addFolder;
+          return onFound;
+        }),
+        // Folders reported after the search ends are not offered.
+        (onFound) =>
+          Effect.sync(() => {
+            onFound.onmessage = constVoid;
+          }),
+      ).pipe(
+        Effect.flatMap((onFound) => nativeCall('detect_game_folders', { onFound })),
+        Effect.flatMap((found) => Effect.sync(() => found.forEach(addFolder))),
+        Effect.catch(() => set({ detectionFailed: true })),
+        Effect.scoped,
+        Effect.ensuring(
+          Effect.suspend(() => {
+            const detectedFolders = [...folders];
+            return set({
+              detectedFolders,
+              wow: folders.has(previous) ? previous : detectedFolders[0] || '',
+              detectingGame: false,
+            });
+          }),
+        ),
+      );
+    });
+
+    /** How each native setting is read and saved, and what the player reads when that fails. */
+    const nativeSettings = {
+      startup: {
+        read: nativeCall('autostart_enabled'),
+        save: (enabled: boolean) => nativeCall('set_autostart', { enabled }),
+        readFailed: 'Could not read the startup setting.',
+        saveFailed: 'Could not change the startup setting. Try again.',
+      },
+      telemetry: {
+        read: Effect.map(nativeCall('telemetry_settings'), ({ enabled }) => enabled),
+        save: (enabled: boolean) =>
+          Effect.map(nativeCall('telemetry_settings', { enabled }), (settings) => settings.enabled),
+        readFailed: 'Could not load usage analytics settings.',
+        saveFailed: 'Could not save usage analytics settings. Try again.',
+      },
+    };
+
+    const putSetting = (name: NativeSettingName, setting: NativeSetting) =>
+      name === 'startup' ? set({ startup: setting }) : set({ telemetry: setting });
+    const patchSetting = (name: NativeSettingName, patch: Partial<NativeSetting>) =>
+      Effect.flatMap(current, (state) => putSetting(name, { ...state[name], ...patch }));
+
+    /** Reads a native setting afresh, as a settings page does each time it opens. */
+    const readSetting = Effect.fn('DesktopSession.readSetting')(function* (
+      name: NativeSettingName,
+    ) {
+      if (!native) return;
+      const { read, readFailed } = nativeSettings[name];
+      yield* FiberHandle.clear(settingCalls[name]);
+      yield* putSetting(name, unreadSetting);
+      yield* FiberHandle.run(
+        settingCalls[name],
+        read.pipe(
+          Effect.flatMap((enabled) => patchSetting(name, { enabled })),
+          Effect.catch(() => patchSetting(name, { error: readFailed })),
+        ),
+      );
+    });
+
+    /** Saves a native setting once it was read, unless a save is already pending. */
+    const changeSetting = Effect.fn('DesktopSession.changeSetting')(function* (
+      name: NativeSettingName,
+      value: boolean,
+    ) {
+      const { enabled, pending } = (yield* current)[name];
+      if (enabled === null || pending !== null) return;
+      const { save, saveFailed } = nativeSettings[name];
+      yield* patchSetting(name, { pending: value, error: '' });
+      yield* FiberHandle.run(
+        settingCalls[name],
+        save(value).pipe(
+          Effect.flatMap((saved) => patchSetting(name, { enabled: saved })),
+          Effect.catch(() => patchSetting(name, { error: saveFailed })),
+          Effect.ensuring(patchSetting(name, { pending: null })),
+        ),
+      );
+    });
+
+    const host = ServerLifecycle.Host.of({
+      launchServer,
+      pollStatus: Effect.asVoid(startStatusRead),
+      refresh,
+      desktopInfo: Effect.fn('DesktopSession.desktopInfo')(function* (info: DesktopInfo) {
+        const onboarding = yield* resumeOnboarding(info.configured);
+        yield* set({ info, wow: info.wow || '', onboarding });
+        if (!info.configured) yield* FiberSet.run(background, searchInstallations);
+      }),
+      addonUpdate: ({ wow, ...addon }) =>
+        Effect.flatMap(current, ({ info }) =>
+          info && info.wow === wow ? set({ info: { ...info, ...addon } }) : Effect.void,
+        ),
+      addonUpdating: (addonUpdating) => set({ addonUpdating }),
+      error: (feedback) => set({ failed: true, feedback }),
+      initializationError: (feedback) => set({ failed: true, feedback, loading: false }),
+    });
+
+    return {
+      /** Runs the server lifecycle until the session is disposed. */
+      mount: Effect.all(
+        [
+          expireFeedback(states, set({ feedback: '' })),
+          native
+            ? ServerLifecycle.run.pipe(Effect.provideService(ServerLifecycle.Host, host))
+            : set({ loading: false }),
+        ],
+        { concurrency: 'unbounded', discard: true },
+      ),
+      refresh,
+      refreshAfterWrite,
+      work,
+      loadModels,
+      /** A typed server request, such as `call((client) => client.auth.cancel())`. */
+      call: serverCall,
+      /** A server request as a write the store shows as busy: `work` over `call`. */
+      write: <A, E extends ServerFailure>(
+        label: string,
+        request: (client: ServerClient) => Effect.Effect<A, E>,
+        success?: string | null,
+        target?: string,
+      ) => work(label, serverCall(request), success, target),
+      /**
+       * Runs an operation for as long as the session lives, whatever started it:
+       * a write a dialog started still finishes after the dialog closes.
+       */
+      detach: <A, E, R>(operation: Effect.Effect<A, E, R>) => FiberSet.run(detached, operation),
+      /** Succeeds with none when the sign-in page could not be opened. */
+      signIn: (profileId?: string, add = false) =>
+        work(
+          'Opening sign-in',
+          serverCall((client) =>
+            client.auth.start({
+              payload: { profileId: profileId || undefined, newAccount: add },
+            }),
+          ).pipe(
+            Effect.flatMap(({ authorizationUrl }) =>
+              nativeCall('open_sign_in', { url: authorizationUrl }),
+            ),
+          ),
+          'Continue in your browser. Wisp will update when sign-in completes.',
+        ),
+      /** Succeeds with none when the sign-in page could not be opened. */
+      signInGrok: Effect.gen(function* () {
+        // Older servers omit grok. They also have no /grok/start route.
+        if (!(yield* current).status?.grok) {
+          yield* set({ failed: true, feedback: grokSignInUnavailable });
+          return Option.none();
+        }
+        return yield* work(
+          'Opening sign-in',
+          serverCall((client) => client.grok.start()).pipe(
+            Effect.flatMap(({ authorizationUrl, userCode }) =>
+              set({ grokCode: userCode }).pipe(
+                Effect.andThen(nativeCall('open_sign_in', { url: authorizationUrl })),
+              ),
+            ),
+          ),
+          'Continue in your browser. Wisp will update when sign-in completes.',
+        );
+      }),
+      searchInstallations,
+      install: Effect.gen(function* () {
+        if ((yield* current).detectingGame) return;
+        yield* work(
+          'Installing addon',
+          Effect.gen(function* () {
+            yield* nativeCall('install_addon', { wow: (yield* current).wow });
+            yield* set({ info: yield* nativeCall('desktop_info') });
+          }),
+          'Addon installed. Restart WoW after the first installation; use /reload for updates.',
+          'installation',
+        );
+      }),
+      importPrevious: Effect.gen(function* () {
+        const source = yield* nativeCall('pick_folder');
+        if (!source) return;
+        yield* work(
+          'Importing previous installation',
+          Effect.gen(function* () {
+            yield* nativeCall('import_legacy', { source });
+            yield* expectService;
+            const info = yield* nativeCall('desktop_info');
+            yield* Ref.set(loadedAccount, '');
+            yield* set({ info, wow: info.wow || '' });
+          }),
+          'Imported chats, memory and protected credentials.',
+        );
+      }),
+      showLogs: work(
+        'Reading logs',
+        nativeCall('read_logs').pipe(Effect.flatMap((logs) => set({ logs }))),
+        null,
+      ),
+      setIntegration: (id: string, enabled: boolean) =>
+        work(
+          'Updating integration',
+          serverCall((client) => client.mcps.setCapability({ payload: { id, enabled } })),
+          'Integration updated.',
+          id,
+        ),
+      setFeature: (id: string, enabled: boolean | null) =>
+        work(
+          'Updating experimental feature',
+          serverCall((client) => client.features.set({ payload: { id, enabled } })),
+          'Experimental feature updated.',
+          'feature:' + id,
+        ),
+      panelAction: (panel: Panel, action: 'show' | 'hide' | 'remove') =>
+        work(
+          'Updating panel',
+          serverCall((client) =>
+            client.panels.action({
+              payload: { action, id: panel.id, characterKey: panel.characterKey },
+            }),
+          ),
+          'Panel updated.',
+          panel.id,
+        ),
+      removeMcp: (server: Mcp) =>
+        work(
+          'Removing connection',
+          serverCall((client) => client.mcps.remove({ payload: { name: server.name } })),
+          'Connection removed.',
+          'mcp:' + server.name,
+        ),
+      testMcp: (server: Mcp) =>
+        work(
+          'Testing ' + server.name,
+          serverCall((client) =>
+            Effect.flatMap(entered(mcpSetup, { server }), (payload) =>
+              client.mcps.test({ payload }),
+            ),
+          ).pipe(
+            Effect.flatMap((result) =>
+              set({ feedback: `Connected. ${result.count} tools available.` }),
+            ),
+          ),
+          undefined,
+          'mcp:' + server.name,
+        ),
+      chooseFolder: work('Choosing folder', pickFolder, undefined, 'folder-picker'),
+      setAppUpdate: Effect.fn('DesktopSession.setAppUpdate')(function* (version: string | null) {
+        yield* Ref.set(appUpdate, version);
+        yield* syncAppUpdate((yield* current).status?.appUpdate);
+      }),
+      /** Reports the page on screen; telemetry that fails is not retried. */
+      reportScreen: (screen: string) =>
+        nativeCall('telemetry_screen', { screen }).pipe(Effect.ignore),
+      readSetting,
+      changeSetting,
+    };
+  });
+};
+
+/**
+ * The desktop session's operations as Effects: the store's writes (`work`),
+ * its server requests (`call`), the status refresh and the rest. Components
+ * hand an Effect that uses it to the store's `run`, which provides it.
+ */
+export class DesktopSession extends Context.Service<
+  DesktopSession,
+  Effect.Success<ReturnType<typeof makeSession>>
+>()('@wisp/desktop/DesktopSession') {}
+
+/**
+ * An operation on the desktop session, such as
+ * `withDesktopSession((session) => session.panelAction(panel, 'remove'))`.
+ * It is `DesktopSession.use`, which React's hook rules mistake for `use`.
+ */
+export const withDesktopSession = <A, E, R>(
+  operation: (session: DesktopSession['Service']) => Effect.Effect<A, E, R>,
+) => Effect.flatMap(Effect.service(DesktopSession), operation);
+
+function createDesktopSession() {
+  let disposed = false;
+
+  function update(patch: Partial<DesktopState>) {
+    if (!disposed) desktopStore.setState(patch);
   }
 
-  async function searchInstallations() {
-    const state = getState();
-    const { info, detectingGame, wow: previous } = state;
-    if (!native || disposed || info?.configured || detectingGame || desktopLocked(state)) {
-      return;
-    }
-    update({ detectingGame: true, detectionFailed: false, feedback: '', failed: false });
-    const folders = new Set<string>();
-    let accepting = true;
-    const addFolder = (folder: string) => {
-      if (accepting && !disposed && !getState().info?.configured) {
-        folders.add(folder);
-      }
-    };
-    try {
-      const onFound = new Channel<string>();
-      onFound.onmessage = addFolder;
-      (await desktop<string[]>('detect_game_folders', { onFound })).forEach(addFolder);
-    } catch {
-      update({ detectionFailed: true });
-    } finally {
-      accepting = false;
-      if (!disposed) {
-        const detectedFolders = [...folders];
-        update({
-          detectedFolders,
-          wow: folders.has(previous) ? previous : detectedFolders[0] || '',
-          detectingGame: false,
-        });
-      }
-    }
+  // The store's one runtime: every Effect of this session runs here, and
+  // disposing it interrupts them, which stops the status poll and removes the
+  // host listeners.
+  const runtime = ManagedRuntime.make(
+    Layer.effect(DesktopSession, makeSession(update)).pipe(Layer.provide(serverLayer)),
+  );
+  const operations = runtime.runSync(Effect.service(DesktopSession));
+
+  /**
+   * Runs a session operation for a component. It settles as the store's
+   * Promise API always has: a failed call rejects with what the call rejected
+   * with, and an operation the disposed session stopped settles with `stopped`.
+   */
+  function settle<A>(
+    operation: Effect.Effect<A, DesktopCallError, DesktopSession>,
+    stopped: A,
+  ): Promise<A> {
+    if (disposed) return Promise.resolve(stopped);
+    return runtime
+      .runPromiseExit(Effect.mapError(operation, rejection))
+      .then((exit) =>
+        Exit.isSuccess(exit)
+          ? exit.value
+          : Cause.hasInterruptsOnly(exit.cause)
+            ? stopped
+            : Promise.reject(Cause.squash(exit.cause)),
+      );
   }
 
   return {
     dispose() {
       disposed = true;
-      stopBridgeLifecycle?.();
+      void runtime.dispose();
     },
     mount() {
-      if (!native) {
-        update({ loading: false });
-        return;
-      }
-      stopBridgeLifecycle = startBridgeLifecycle({
-        onDesktopInfo(info) {
-          update({ info, wow: info.wow || '', onboarding: resumeOnboarding(info.configured) });
-          if (!info.configured) void searchInstallations();
-        },
-        onAddonUpdate({ wow, ...addon }) {
-          const { info } = getState();
-          if (info && info.wow === wow) update({ info: { ...info, ...addon } });
-        },
-        onAddonUpdating: (addonUpdating) => update({ addonUpdating }),
-        launchBridge,
-        refresh,
-        onError: (feedback) => update({ failed: true, feedback }),
-        onInitializationError: (feedback) => update({ failed: true, feedback, loading: false }),
-      });
+      void settle(operations.mount, undefined);
     },
     actions: {
-      refresh,
-      refreshAfterWrite,
-      work,
-      loadModels,
-      signIn,
-      signInGrok,
-      searchInstallations,
-      install,
-      importPrevious,
+      /**
+       * Runs an Effect a component hands the store, with `DesktopSession`
+       * provided. It lives as long as the session, not the component: a write
+       * started in a dialog still finishes, and refreshes, after the dialog
+       * closes; disposing the session interrupts it. The Promise settles when
+       * it ends, for callers such as a form that track a submission.
+       */
+      run: (effect: Effect.Effect<unknown, never, DesktopSession>) =>
+        settle(Effect.asVoid(Effect.flatMap(operations.detach(effect), Fiber.join)), undefined),
+      refresh: () => settle(operations.refresh, undefined),
+      /** Resolves false when the sign-in page could not be opened. */
+      signIn: (profileId?: string, add?: boolean) =>
+        settle(Effect.map(operations.signIn(profileId, add), Option.isSome), false),
+      /** Resolves false when Grok sign-in is unavailable or the page could not be opened. */
+      signInGrok: () => settle(Effect.map(operations.signInGrok, Option.isSome), false),
+      searchInstallations: () => settle(operations.searchInstallations, undefined),
+      install: () => settle(operations.install, undefined),
+      importPrevious: () => settle(operations.importPrevious, undefined),
       /** Remember setup as done while the wizard still shows its last screen. */
       markOnboardingComplete() {
-        try {
-          localStorage.setItem(onboardingKey, 'complete');
-        } catch {
-          // Setup can still finish when webview storage is unavailable.
-        }
+        completeOnboarding();
       },
       finishOnboarding() {
-        try {
-          localStorage.setItem(onboardingKey, 'complete');
-        } catch {
-          // Setup can still finish when webview storage is unavailable.
-        }
+        completeOnboarding();
         update({ onboarding: false });
       },
-      showLogs,
-      setIntegration,
-      setFeature,
-      panelAction,
-      removeMcp,
-      testMcp,
-      chooseFolder: () => work('Choosing folder', pickFolder, undefined, 'folder-picker'),
+      showLogs: () => settle(Effect.asVoid(operations.showLogs), undefined),
+      setIntegration: (id: string, enabled: boolean) =>
+        settle(Effect.asVoid(operations.setIntegration(id, enabled)), undefined),
+      setFeature: (id: string, enabled: boolean | null) =>
+        settle(Effect.asVoid(operations.setFeature(id, enabled)), undefined),
+      panelAction: (panel: Panel, action: 'show' | 'hide' | 'remove') =>
+        settle(Effect.asVoid(operations.panelAction(panel, action)), undefined),
+      removeMcp(server: Mcp) {
+        update({
+          confirm: {
+            label: `Remove “${server.name}”?`,
+            action: operations.removeMcp(server),
+          },
+        });
+      },
+      testMcp: (server: Mcp) => settle(Effect.asVoid(operations.testMcp(server)), undefined),
+      chooseFolder: () => settle(Effect.map(operations.chooseFolder, Option.isSome), false),
       selectFolder: (wow: string) => update({ wow }),
       dismissAddonReload: () => {
-        const { info } = getState();
+        const { info } = desktopStore.getState();
         if (info?.addonUpdateNotice === 'reload_required') {
           update({ info: { ...info, addonUpdateNotice: null } });
         }
       },
       setConfirmation: (confirm: Confirmation | null) => update({ confirm }),
       setBusy: (busy: string) => update({ busy }),
+      /** Reads a native setting for a settings page that opens. */
+      readSetting: (name: NativeSettingName) => {
+        void settle(operations.readSetting(name), undefined);
+      },
+      /** Saves a native setting the player switched. */
+      changeSetting: (name: NativeSettingName, value: boolean) => {
+        void settle(operations.changeSetting(name, value), undefined);
+      },
       /** The app update the updater found (null when none), announced in game. */
       setAppUpdate: (version: string | null) => {
-        appUpdate = version;
-        syncAppUpdate(getState().status?.appUpdate);
+        void settle(operations.setAppUpdate(version), undefined);
+      },
+      /** Reports the page on screen to telemetry. */
+      reportScreen: (screen: string) => {
+        void settle(operations.reportScreen(screen), undefined);
       },
       clearFeedback: () => update({ feedback: '' }),
     },

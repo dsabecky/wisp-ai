@@ -1,8 +1,8 @@
-import { GROK_SUBSCRIPTION_ID, type ProviderId } from '@wisp/protocol/providers';
+import { GROK_SUBSCRIPTION_ID } from '@wisp/protocol/providers';
+import type { ProviderId } from '@wisp/protocol/providers';
 import { useEffect, useRef, useState } from 'react';
-import { bridge, call } from '../../api';
-import { desktopLocked, grokSignInUnavailable } from '../../desktop-controller';
-import { useDesktop, useDesktopActions } from '../../use-desktop';
+import { desktopLocked, grokSignInUnavailable, withDesktopSession } from '../../desktop-controller';
+import { useDesktop, useDesktopActions, useDesktopRun } from '../../use-desktop';
 import ConnectionEditor from '../connections/ConnectionEditor';
 import DefaultModelSettings from '../connections/DefaultModelSettings';
 import { ProviderLogo, providerPresentation } from '../connections/provider-directory';
@@ -35,7 +35,8 @@ export default function OnboardingProvider({
     busy: state.busy,
     online: !!state.status,
   }));
-  const { signIn, signInGrok, work } = useDesktopActions();
+  const { signIn, signInGrok } = useDesktopActions();
+  const run = useDesktopRun();
   const subscriptionProvider = provider === 'openai' || provider === 'xai';
   const account = provider === 'xai' ? grok : auth;
   const [method, setMethod] = useState<'choose' | 'api' | 'subscription'>(
@@ -131,12 +132,9 @@ export default function OnboardingProvider({
         ) : (
           <>
             {grokUnavailable ? (
-              <p
-                className="m-0 border-t [border-top-style:solid] border-t-border pt-4 text-[13px] text-muted"
-                role="status"
-              >
+              <output className="m-0 border-t [border-top-style:solid] border-t-border pt-4 text-[13px] text-muted">
                 {grokSignInUnavailable}
-              </p>
+              </output>
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-3 border-t [border-top-style:solid] border-t-border pt-4">
                 <div>
@@ -149,14 +147,12 @@ export default function OnboardingProvider({
                         : 'Sign in with your ChatGPT account.'}
                   </p>
                   {pending && provider === 'xai' && grokCode && (
-                    <p className="text-[13px]" role="status">
+                    <output className="text-[13px]">
                       Confirm this code in your browser: <strong>{grokCode}</strong>
-                    </p>
+                    </output>
                   )}
                   {account?.message && (
-                    <p className="text-[13px] text-muted" role="status">
-                      {account.message}
-                    </p>
+                    <output className="text-[13px] text-muted">{account.message}</output>
                   )}
                 </div>
                 {pending ? (
@@ -164,15 +160,15 @@ export default function OnboardingProvider({
                     disabled={!!busy}
                     onClick={() => {
                       signInTracking.cancelling();
-                      void work(
-                        'Cancelling sign-in',
-                        () =>
-                          call(
-                            provider === 'xai'
-                              ? bridge.grok.cancel.$post()
-                              : bridge.auth.cancel.$post(),
+                      void run(
+                        withDesktopSession((session) =>
+                          session.write(
+                            'Cancelling sign-in',
+                            (client) =>
+                              provider === 'xai' ? client.grok.cancel() : client.auth.cancel(),
+                            null,
                           ),
-                        null,
+                        ),
                       );
                     }}
                   >

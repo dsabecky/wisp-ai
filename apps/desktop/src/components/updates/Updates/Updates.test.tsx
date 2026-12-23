@@ -1,13 +1,15 @@
 import { beforeEach, afterEach, expect, test, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { listen } from '@tauri-apps/api/event';
-import { desktop } from '../../../api';
+import { desktop } from '../../../api/desktop';
+import { fakeDesktop } from '../../../desktop-test-helpers';
 import { chooseOption } from '../../../select-test-helpers';
-import Updates, { AUTO_INSTALL_IDLE_MS, GAME_CHECK_MS } from './Updates';
+import Updates from './Updates';
+import { AUTO_INSTALL_IDLE_MS, GAME_CHECK_MS } from './updates-store';
 
-vi.mock('../../../api', () => ({ native: true, desktop: vi.fn() }));
+vi.mock('../../../api/desktop', () => ({ native: true, desktop: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
-const release = { version: '0.3.0', notes: 'Improved game connection.' };
+const release = { version: '0.3.0', notes: 'Improved game connection.', downgrade: false };
 const props = () => ({
   showSettings: true,
   version: '0.0.1',
@@ -17,14 +19,14 @@ const props = () => ({
 });
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(desktop).mockImplementation(async (command, args) => {
-    if (command === 'update_channel') {
-      return (args?.channel || 'stable') as never;
-    }
-    if (command === 'update_auto_install') return (args?.enabled ?? false) as never;
-    if (command === 'download_update') return release.version as never;
-    return { supported: true, update: release } as never;
-  });
+  vi.mocked(desktop).mockImplementation(
+    fakeDesktop({
+      update_channel: (args) => (args?.channel === 'nightly' ? 'nightly' : 'stable'),
+      update_auto_install: (args) => args?.enabled === true,
+      download_update: () => release.version,
+      check_update: () => ({ supported: true, update: release }),
+    }),
+  );
 });
 
 /** Whether the mocked process list has WoW running. */
@@ -32,14 +34,19 @@ let gameRunning = false;
 /** Saved automatic installs on; install calls stay pending unless `install` says otherwise. */
 function autoInstallOn(install: () => Promise<unknown> = () => new Promise(() => {})) {
   gameRunning = false;
-  vi.mocked(desktop).mockImplementation(async (command, args) => {
-    if (command === 'game_running') return gameRunning as never;
-    if (command === 'update_channel') return 'stable' as never;
-    if (command === 'update_auto_install') return (args?.enabled ?? true) as never;
-    if (command === 'download_update') return release.version as never;
-    if (command === 'install_update') return install() as never;
-    return { supported: true, update: release } as never;
+  const implementation = fakeDesktop({
+    game_running: () => gameRunning,
+    update_channel: () => 'stable',
+    update_auto_install: (args) => args?.enabled !== false,
+    download_update: () => release.version,
+    install_update: async () => {
+      await install();
+      return null;
+    },
+    check_update: () => ({ supported: true, update: release }),
   });
+  vi.mocked(desktop).mockImplementation(implementation);
+  return implementation;
 }
 
 const installCalls = () =>
@@ -102,7 +109,11 @@ test('installation locks app operations, reports waiting, and can retry after fa
   expect(screen.getByRole('progressbar', { name: 'Update download' }).hasAttribute('value')).toBe(
     false,
   );
-  const callback = vi.mocked(listen).mock.calls[0][1];
+  const listener = vi.mocked(listen).mock.calls[0];
+  if (!listener) {
+    throw new Error('Expected the update-progress listener to be registered');
+  }
+  const callback = listener[1];
   callback({
     event: 'update-progress',
     id: 0,
@@ -121,14 +132,16 @@ test('installation locks app operations, reports waiting, and can retry after fa
   await screen.findByRole('alert');
   expect(options.onBusy).toHaveBeenLastCalledWith('');
   expect(
-    (screen.getByRole('button', { name: 'Update and restart' }) as HTMLButtonElement).disabled,
+    screen.getByRole<HTMLButtonElement>('button', { name: 'Update and restart' }).disabled,
   ).toBe(false);
 });
 
 test('unsupported builds offer no installer', async () => {
   vi.mocked(desktop).mockImplementation(
-    async (command) =>
-      (command === 'update_channel' ? 'stable' : { supported: false, update: null }) as never,
+    fakeDesktop({
+      update_channel: () => 'stable',
+      check_update: () => ({ supported: false, update: null }),
+    }),
   );
   render(<Updates {...props()} />);
   await screen.findByText('Updates are available in the installed Windows x64 release.');
@@ -174,6 +187,23 @@ test('with automatic installs off, nothing downloads or installs while idle', as
   expect(installCalls()).toHaveLength(0);
 });
 
+test('an older version offered by returning to Stable never downloads or installs by itself', async () => {
+  vi.useFakeTimers();
+  const mocked = autoInstallOn();
+  const older = { version: '0.2.0', notes: 'Stable notes.', downgrade: true };
+  vi.mocked(desktop).mockImplementation(
+    fakeDesktop({ check_update: () => ({ supported: true, update: older }) }, mocked),
+  );
+  render(<Updates {...props()} idle />);
+  await act(() => vi.advanceTimersByTimeAsync(AUTO_INSTALL_IDLE_MS * 2));
+  expect(desktop).not.toHaveBeenCalledWith('download_update');
+  expect(installCalls()).toHaveLength(0);
+  expect(
+    screen.getByText(/older than the one installed, so it never installs by itself/),
+  ).toBeTruthy();
+  expect(screen.queryByText(/installs by itself after 10 minutes/)).toBeNull();
+});
+
 test('a downloaded update installs after Wisp stays idle, and activity restarts the wait', async () => {
   vi.useFakeTimers();
   autoInstallOn();
@@ -208,8 +238,7 @@ test('an automatic install says it is opening the updater, not waiting for a rep
 
 test('a failed background download is retried by the next check', async () => {
   vi.useFakeTimers();
-  autoInstallOn();
-  const base = vi.mocked(desktop).getMockImplementation()!;
+  const base = autoInstallOn();
   let failures = 1;
   vi.mocked(desktop).mockImplementation(async (command, args) => {
     if (command === 'download_update' && failures-- > 0) throw Error('offline');
@@ -238,7 +267,7 @@ test('an update waits for WoW to stay closed for the whole idle window', async (
   expect(installCalls()).toHaveLength(0);
   expect(desktop).toHaveBeenCalledWith('game_running');
 
-  // Closing WoW starts the wait; the bridge may still report the game connected.
+  // Closing WoW starts the wait; the server may still report the game connected.
   gameRunning = false;
   await act(() => vi.advanceTimersByTimeAsync(GAME_CHECK_MS));
   await act(() => vi.advanceTimersByTimeAsync(AUTO_INSTALL_IDLE_MS - 1000));
@@ -283,14 +312,16 @@ test('a failed automatic install is reported and left to the user', async () => 
   await act(() => vi.advanceTimersByTimeAsync(AUTO_INSTALL_IDLE_MS * 2));
   expect(installCalls()).toHaveLength(1);
   expect(
-    (screen.getByRole('button', { name: 'Update and restart' }) as HTMLButtonElement).disabled,
+    screen.getByRole<HTMLButtonElement>('button', { name: 'Update and restart' }).disabled,
   ).toBe(false);
 });
 
 test('the automatic install setting is saved', async () => {
   render(<Updates {...props()} />);
-  const toggle = await screen.findByRole('switch', { name: 'Install updates automatically' });
-  await waitFor(() => expect((toggle as HTMLButtonElement).disabled).toBe(false));
+  const toggle = await screen.findByRole<HTMLButtonElement>('switch', {
+    name: 'Install updates automatically',
+  });
+  await waitFor(() => expect(toggle.disabled).toBe(false));
   await fireEvent.click(toggle);
   await waitFor(() =>
     expect(desktop).toHaveBeenCalledWith('update_auto_install', { enabled: true }),
@@ -301,13 +332,50 @@ test('the automatic install setting is saved', async () => {
 test('a failed check after switching cannot offer the previous channel installer', async () => {
   render(<Updates {...props()} />);
   await screen.findByText(release.notes);
-  vi.mocked(desktop).mockImplementation(async (command) => {
-    if (command === 'update_channel') {
-      return 'nightly' as never;
-    }
-    throw Error('Nightly feed unavailable');
-  });
+  vi.mocked(desktop).mockImplementation(
+    fakeDesktop({ update_channel: () => 'nightly' }, async () => {
+      throw Error('Nightly feed unavailable');
+    }),
+  );
   await chooseOption(screen.getByRole('combobox', { name: 'Update channel' }), 'Nightly');
   await screen.findByRole('alert');
   expect(screen.queryByRole('button', { name: 'Update and restart' })).toBeNull();
+});
+
+test('while an update waits, Wisp asks Windows about WoW every 30 seconds until unmounted', async () => {
+  vi.useFakeTimers();
+  autoInstallOn();
+  gameRunning = true;
+  const gameChecks = () =>
+    vi.mocked(desktop).mock.calls.filter(([command]) => command === 'game_running');
+  const view = render(<Updates {...props()} idle />);
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(gameChecks()).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(GAME_CHECK_MS - 1));
+  expect(gameChecks()).toHaveLength(1);
+  await act(() => vi.advanceTimersByTimeAsync(1));
+  expect(gameChecks()).toHaveLength(2);
+
+  view.unmount();
+  await act(() => vi.advanceTimersByTimeAsync(GAME_CHECK_MS * 3));
+  expect(gameChecks()).toHaveLength(2);
+});
+
+test('unmounting removes the progress listener, also one that registers afterwards', async () => {
+  const unlisten = vi.fn();
+  vi.mocked(listen).mockResolvedValueOnce(unlisten);
+  render(<Updates {...props()} />).unmount();
+  await waitFor(() => expect(unlisten).toHaveBeenCalledOnce());
+
+  let register: (stop: () => void) => void = () => {};
+  vi.mocked(listen).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        register = resolve;
+      }),
+  );
+  render(<Updates {...props()} />).unmount();
+  const late = vi.fn();
+  register(late);
+  await waitFor(() => expect(late).toHaveBeenCalledOnce());
 });

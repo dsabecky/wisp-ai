@@ -1,10 +1,10 @@
 import type { ConnectionView, ProviderId } from '@wisp/protocol/providers';
+import { Effect } from 'effect';
 import { useState } from 'react';
-import { bridge, call } from '../../api';
 import { ActionProgress } from '../ui/ActionProgress';
 import { Button, Card } from '../ui/Controls';
 import ConnectionEditor from './ConnectionEditor';
-import { desktopLocked } from '../../desktop-controller';
+import { desktopLocked, withDesktopSession } from '../../desktop-controller';
 import { useDesktop, useDesktopActions } from '../../use-desktop';
 
 export default function ApiConnections({ provider }: { provider: ProviderId }) {
@@ -15,7 +15,7 @@ export default function ApiConnections({ provider }: { provider: ProviderId }) {
     online: !!state.status,
     connections: state.status?.connections,
   }));
-  const { loadModels, setConfirmation, work } = useDesktopActions();
+  const { setConfirmation } = useDesktopActions();
   const [editing, setEditing] = useState<{ connection?: ConnectionView } | null>(null);
   const [dismissedInitialEditor, dismissInitialEditor] = useState(false);
   const connections =
@@ -93,18 +93,18 @@ export default function ApiConnections({ provider }: { provider: ProviderId }) {
               onClick={() =>
                 setConfirmation({
                   label: `Remove “${connection.name}”? Chats and memory stay on this computer. Chats using this connection will need another model.`,
-                  run: () =>
-                    work(
+                  action: withDesktopSession((session) =>
+                    session.work(
                       'Removing AI connection',
-                      async () => {
-                        await call(
-                          bridge.connections.remove.$post({ json: { id: connection.id } }),
-                        );
-                        await loadModels();
-                      },
+                      session
+                        .call((client) =>
+                          client.connections.remove({ payload: { id: connection.id } }),
+                        )
+                        .pipe(Effect.andThen(session.loadModels)),
                       'Connection removed.',
                       'connections',
                     ),
+                  ),
                 })
               }
             >

@@ -1,9 +1,23 @@
+import { Effect, Schema } from 'effect';
+
 // Writes plain data as a Lua 5.1 table literal with sorted keys, so a
 // regeneration only changes the lines whose game data changed.
-export type LuaValue = string | number | boolean | null | undefined | LuaValue[] | LuaTable;
+export type LuaValue =
+  | string
+  | number
+  | boolean
+  | null
+  | undefined
+  | readonly LuaValue[]
+  | LuaTable;
 export interface LuaTable {
   [key: string]: LuaValue;
 }
+
+/** The data cannot be written as Lua: a number with no Lua literal, or a name that is not an identifier. */
+export class LuaWriteError extends Schema.TaggedError<LuaWriteError>()('LuaWriteError', {
+  message: Schema.String,
+}) {}
 
 const IDENTIFIER = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const KEYWORDS = new Set(
@@ -29,56 +43,56 @@ export function luaString(value: string): string {
   );
 }
 
-function scalar(value: LuaValue): string | undefined {
-  if (value === null || value === undefined) {
-    return undefined;
-  }
+const scalar = (value: string | number | boolean): Effect.Effect<string, LuaWriteError> => {
   if (typeof value === 'string') {
-    return luaString(value);
+    return Effect.succeed(luaString(value));
   }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value)) {
-      throw new Error(`Cannot write ${value} to Lua`);
-    }
-    return String(value);
+  if (typeof value === 'number' && !Number.isFinite(value)) {
+    return Effect.fail(new LuaWriteError({ message: `Cannot write ${value} to Lua` }));
   }
-  if (typeof value === 'boolean') {
-    return String(value);
-  }
-  return undefined;
+  return Effect.succeed(String(value));
+};
+
+// Array.isArray does not narrow a readonly array out of a union.
+export function isList(value: LuaValue): value is readonly LuaValue[] {
+  return Array.isArray(value);
 }
 
 // Tables that fit in the line (StyLua's 100 columns, counting what precedes
 // the value and a trailing comma) stay on one line; others put one entry per line.
-export function luaValue(value: LuaValue, indent = '', before = indent.length): string {
-  const simple = scalar(value);
-  if (simple !== undefined) {
-    return simple;
-  }
+export const luaValue = Effect.fn('Lua.luaValue')(function* (
+  value: LuaValue,
+  indent: string = '',
+  before: number = indent.length,
+): Effect.fn.Return<string, LuaWriteError> {
   if (value === null || value === undefined) {
     return 'nil';
   }
+  if (typeof value !== 'object') {
+    return yield* scalar(value);
+  }
   const inner = indent + '    ';
-  const table = value as LuaTable;
-  const entries = Array.isArray(value)
-    ? value.map((item) => luaValue(item, inner))
-    : Object.keys(table)
-        .filter((name) => table[name] !== undefined && table[name] !== null)
-        .sort((a, b) => {
-          const na = Number(a);
-          const nb = Number(b);
-          return Number.isInteger(na) && Number.isInteger(nb)
-            ? na - nb
-            : a < b
-              ? -1
-              : a > b
-                ? 1
-                : 0;
-        })
-        .map(
-          (name) =>
-            `${key(name)} = ${luaValue(table[name], inner, inner.length + key(name).length + 3)}`,
-        );
+  const entries = isList(value)
+    ? yield* Effect.forEach(value, (item) => luaValue(item, inner))
+    : yield* Effect.forEach(
+        Object.keys(value)
+          .filter((name) => value[name] !== undefined && value[name] !== null)
+          .sort((a, b) => {
+            const na = Number(a);
+            const nb = Number(b);
+            return Number.isInteger(na) && Number.isInteger(nb)
+              ? na - nb
+              : a < b
+                ? -1
+                : a > b
+                  ? 1
+                  : 0;
+          }),
+        (name) =>
+          luaValue(value[name], inner, inner.length + key(name).length + 3).pipe(
+            Effect.map((written) => `${key(name)} = ${written}`),
+          ),
+      );
   const line = `{ ${entries.join(', ')} }`;
   if (!entries.length) {
     return '{}';
@@ -87,18 +101,23 @@ export function luaValue(value: LuaValue, indent = '', before = indent.length): 
     return line;
   }
   return `{\n${entries.map((entry) => inner + entry + ',').join('\n')}\n${indent}}`;
-}
+});
 
 // A generated addon file: header comment, then ns.Data.<name> = <value>.
-export function luaModule(name: string, header: string[], value: LuaValue): string {
+export const luaModule = Effect.fn('Lua.luaModule')(function* (
+  name: string,
+  header: string[],
+  value: LuaValue,
+) {
   if (!IDENTIFIER.test(name)) {
-    throw new Error(`Invalid data name ${name}`);
+    return yield* new LuaWriteError({ message: `Invalid data name ${name}` });
   }
+  const written = yield* luaValue(value, '', `ns.Data.${name} = `.length);
   return [
     ...header.map((line) => `-- ${line}`.trimEnd()),
     'local _, ns = ...',
     '',
-    `ns.Data.${name} = ${luaValue(value, '', `ns.Data.${name} = `.length)}`,
+    `ns.Data.${name} = ${written}`,
     '',
   ].join('\n');
-}
+});

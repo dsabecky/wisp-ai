@@ -1,9 +1,12 @@
 import { useForm, useSelector } from '@tanstack/react-form';
-import { bridge, call, desktop, type Status } from '../../api';
+import { Effect, Option } from 'effect';
+import { searchSetup } from '@wisp/protocol/search';
+import type { Status } from '../../api';
+import { entered, nativeCall } from '../../api/calls';
 import { ActionProgress } from '../ui/ActionProgress';
 import { Button, Card, Input, Select } from '../ui/Controls';
-import { desktopLocked } from '../../desktop-controller';
-import { useDesktop, useDesktopActions } from '../../use-desktop';
+import { desktopLocked, withDesktopSession } from '../../desktop-controller';
+import { useDesktop, useDesktopActions, useDesktopRun } from '../../use-desktop';
 
 type SearchProvider = NonNullable<Status['search']>['provider'];
 type SearchFields = { provider: SearchProvider | null; apiKey: string };
@@ -35,20 +38,29 @@ export default function WebSearchSettings() {
     online: !!state.status,
     search: state.status?.search,
   }));
-  const { setConfirmation, work } = useDesktopActions();
+  const { setConfirmation } = useDesktopActions();
+  const run = useDesktopRun();
   const saved = app.search;
   const savedProvider = saved?.provider ?? 'auto';
   const form = useForm({
     defaultValues,
-    onSubmit: async ({ value, formApi }) => {
-      const saved = await work(
-        'Saving search settings',
-        () => call(bridge.search.save.$post({ json: searchInput(value, savedProvider) })),
-        'Search settings saved.',
-        'search',
-      );
-      if (saved) formApi.reset();
-    },
+    onSubmit: ({ value, formApi }) =>
+      run(
+        withDesktopSession((session) =>
+          session.work(
+            'Saving search settings',
+            Effect.flatMap(entered(searchSetup, searchInput(value, savedProvider)), (payload) =>
+              session.call((client) => client.search.save({ payload })),
+            ),
+            'Search settings saved.',
+            'search',
+          ),
+        ).pipe(
+          Effect.flatMap((saved) =>
+            Option.isSome(saved) ? Effect.sync(() => formApi.reset()) : Effect.void,
+          ),
+        ),
+      ),
   });
   const submitting = useSelector(form.store, (state) => state.isSubmitting);
   const disabled = app.locked || !app.online || submitting;
@@ -110,11 +122,15 @@ export default function WebSearchSettings() {
             intent="quiet"
             disabled={!!app.busy}
             onClick={() =>
-              work(
-                'Opening Exa dashboard',
-                () => desktop('open_exa_dashboard'),
-                'An API key is optional; public search works without one.',
-                'search',
+              void run(
+                withDesktopSession((session) =>
+                  session.work(
+                    'Opening Exa dashboard',
+                    nativeCall('open_exa_dashboard'),
+                    'An API key is optional; public search works without one.',
+                    'search',
+                  ),
+                ),
               )
             }
           >
@@ -123,16 +139,21 @@ export default function WebSearchSettings() {
           <Button
             disabled={disabled}
             onClick={() =>
-              work(
-                'Testing Exa',
-                () =>
-                  call(
-                    bridge.search.test.$post({
-                      json: searchInput(form.state.values, savedProvider),
-                    }),
+              void run(
+                withDesktopSession((session) =>
+                  session.work(
+                    'Testing Exa',
+                    Effect.suspend(() =>
+                      entered(searchSetup, searchInput(form.state.values, savedProvider)),
+                    ).pipe(
+                      Effect.flatMap((payload) =>
+                        session.call((client) => client.search.test({ payload })),
+                      ),
+                    ),
+                    'Exa accepted the test search. Results depend on source coverage.',
+                    'search',
                   ),
-                'Exa accepted the test search. Results depend on source coverage.',
-                'search',
+                ),
               )
             }
           >
@@ -150,13 +171,14 @@ export default function WebSearchSettings() {
                 setConfirmation({
                   label:
                     'Remove the saved Exa API key? Searches will use public Exa access and its free rate limits.',
-                  run: () =>
-                    work(
+                  action: withDesktopSession((session) =>
+                    session.write(
                       'Removing Exa key',
-                      () => call(bridge.search['remove-exa'].$post({ json: {} })),
+                      (client) => client.search.removeExa({ payload: {} }),
                       'Exa key removed.',
                       'search',
                     ),
+                  ),
                 })
               }
             >
