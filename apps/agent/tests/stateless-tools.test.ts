@@ -1,17 +1,26 @@
 import { test } from 'vitest';
+import { Schema } from 'effect';
 import assert from 'node:assert/strict';
 import { createOpenAI } from '@ai-sdk/openai';
 import { generateText, tool, stepCountIs } from 'ai';
-import { z } from 'zod';
-import { subscriptionCallOptions } from '../src/model-tools.ts';
+import { effectToolInput } from '../src/tools/tool.ts';
+import { NoArgs } from '../src/contract/tool-inputs.ts';
+import { subscriptionCallOptions } from '../src/models/model-tools.ts';
+
+const ModelRequest = Schema.Struct({
+  store: Schema.optionalKey(Schema.Boolean),
+  include: Schema.optionalKey(Schema.Array(Schema.String)),
+  input: Schema.Array(Schema.Record(Schema.String, Schema.Unknown)),
+});
+const decodeRequest = Schema.decodeUnknownSync(Schema.fromJsonString(ModelRequest));
 
 test('a stateless tool round trip resends encrypted reasoning instead of referencing unpersisted items', async () => {
-  const requests: { store?: boolean; include?: string[]; input: Record<string, unknown>[] }[] = [];
+  const requests: (typeof ModelRequest.Type)[] = [];
   let toolCalls = 0;
   const provider = createOpenAI({
     apiKey: 'test',
     fetch: async (_url, init) => {
-      requests.push(JSON.parse(String(init?.body)));
+      requests.push(decodeRequest(String(init?.body)));
       return Response.json({
         id: `response-${requests.length}`,
         created_at: 1,
@@ -49,7 +58,7 @@ test('a stateless tool round trip resends encrypted reasoning instead of referen
     stopWhen: stepCountIs(2),
     tools: {
       lookup: tool({
-        inputSchema: z.object({}),
+        inputSchema: effectToolInput(NoArgs),
         execute: async () => {
           toolCalls++;
           return { answer: 'Ready' };
@@ -61,15 +70,17 @@ test('a stateless tool round trip resends encrypted reasoning instead of referen
   assert.equal(toolCalls, 1);
   assert.equal(requests.length, 2);
   assert.ok(requests.every((request) => request.store === false));
-  assert.ok(requests[0].include?.includes('reasoning.encrypted_content'));
-  assert.ok(!requests[1].input.some((item) => item.type === 'item_reference'));
+  const [first, second] = requests;
+  assert.ok(first && second);
+  assert.ok(first.include?.includes('reasoning.encrypted_content'));
+  assert.ok(!second.input.some((item) => item.type === 'item_reference'));
   assert.ok(
-    requests[1].input.some(
+    second.input.some(
       (item) => item.type === 'reasoning' && item.encrypted_content === 'opaque-test',
     ),
   );
   assert.ok(
-    requests[1].input.some(
+    second.input.some(
       (item) => item.type === 'function_call_output' && item.call_id === 'call-test',
     ),
   );

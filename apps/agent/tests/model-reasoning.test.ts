@@ -1,35 +1,38 @@
 import { afterEach, expect, test, vi } from 'vitest';
-import { connectionModel } from '../src/connection-model.ts';
-import { modelReasoningEfforts } from '../src/reasoning.ts';
+
+import { fetchSend, searchEnabled, testModel } from './model-send.ts';
+import { modelReasoningEfforts } from '../src/models/reasoning.ts';
 
 import type { ProviderId } from '@wisp/protocol/providers';
+import { Schema } from 'effect';
+import { at, defined, numberAt } from './support.ts';
+
+const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json));
 afterEach(() => vi.unstubAllGlobals());
 async function request(provider: ProviderId, modelId: string, effort: string, stream = false) {
-  let body: Record<string, any> | undefined;
+  let body: Schema.Json | undefined;
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-    body = JSON.parse(String(init.body));
+    body = decodeJson(String(init.body));
     throw Error('Captured native request');
   });
-  const model = connectionModel(
-    {
+  const model = testModel({
+    selected: {
       model: 'test',
       modelId,
       provider,
       connectionId: '35302f8c-128a-48fb-98a1-9eb03bb71f72',
       effort,
     },
-    'http://127.0.0.1:43187',
-    'local',
-    async () => false,
-  );
+    send: fetchSend('http://127.0.0.1:43187'),
+    webSearchEnabled: searchEnabled(false),
+  });
   const options = {
     prompt: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'Hello' }] }],
   };
   await expect(stream ? model.doStream(options) : model.doGenerate(options)).rejects.toThrow(
     'Captured native request',
   );
-  expect(body).toBeDefined();
-  return body!;
+  return defined(body);
 }
 test('model catalogs expose supported reasoning choices without applying them to unknown models', () => {
   expect(modelReasoningEfforts('openai', 'gpt-5.4')).toContain('xhigh');
@@ -54,69 +57,85 @@ test('model catalogs expose supported reasoning choices without applying them to
 test.each([false, true])(
   'native reasoning is encoded for generate/stream (stream=%s)',
   async (stream) => {
-    expect((await request('openai', 'gpt-5.4', 'high', stream)).reasoning.effort).toBe('high');
-    const claude = await request('anthropic', 'claude-sonnet-4-6', 'high', stream);
-    expect(claude.thinking.type).toBe('adaptive');
-    expect(claude.output_config.effort).toBe('high');
-    expect((await request('anthropic', 'claude-sonnet-4-6', 'none', stream)).thinking.type).toBe(
-      'disabled',
+    expect(at(await request('openai', 'gpt-5.4', 'high', stream), 'reasoning', 'effort')).toBe(
+      'high',
     );
-    const gemini = await request('google', 'gemini-3-flash-preview', 'low', stream);
-    expect(gemini.generationConfig.thinkingConfig.thinkingLevel).toBe('low');
+    const claude = await request('anthropic', 'claude-sonnet-4-6', 'high', stream);
+    expect(at(claude, 'thinking', 'type')).toBe('adaptive');
+    expect(at(claude, 'output_config', 'effort')).toBe('high');
     expect(
-      (await request('google', 'gemini-2.5-flash', 'none', stream)).generationConfig.thinkingConfig
-        .thinkingBudget,
+      at(await request('anthropic', 'claude-sonnet-4-6', 'none', stream), 'thinking', 'type'),
+    ).toBe('disabled');
+    const gemini = await request('google', 'gemini-3-flash-preview', 'low', stream);
+    expect(at(gemini, 'generationConfig', 'thinkingConfig', 'thinkingLevel')).toBe('low');
+    expect(
+      at(
+        await request('google', 'gemini-2.5-flash', 'none', stream),
+        'generationConfig',
+        'thinkingConfig',
+        'thinkingBudget',
+      ),
     ).toBe(0);
     const deepseek = await request('deepseek', 'deepseek-flash', 'max', stream);
-    expect(deepseek.thinking.type).toBe('enabled');
-    expect(deepseek.reasoning_effort).toBe('max');
-    expect((await request('deepseek', 'deepseek-flash', 'none', stream)).thinking.type).toBe(
-      'disabled',
-    );
-    expect((await request('xai', 'grok-4.6', 'xhigh', stream)).reasoning.effort).toBe('xhigh');
-    expect((await request('groq', 'openai/gpt-oss-120b', 'low', stream)).reasoning_effort).toBe(
-      'low',
-    );
-    expect((await request('groq', 'qwen/qwen3.6-27b', 'enabled', stream)).reasoning_effort).toBe(
-      'default',
+    expect(at(deepseek, 'thinking', 'type')).toBe('enabled');
+    expect(at(deepseek, 'reasoning_effort')).toBe('max');
+    expect(
+      at(await request('deepseek', 'deepseek-flash', 'none', stream), 'thinking', 'type'),
+    ).toBe('disabled');
+    expect(at(await request('xai', 'grok-4.6', 'xhigh', stream), 'reasoning', 'effort')).toBe(
+      'xhigh',
     );
     expect(
-      (await request('mistral', 'magistral-small-latest', 'enabled', stream)).reasoning_effort,
+      at(await request('groq', 'openai/gpt-oss-120b', 'low', stream), 'reasoning_effort'),
+    ).toBe('low');
+    expect(
+      at(await request('groq', 'qwen/qwen3.6-27b', 'enabled', stream), 'reasoning_effort'),
+    ).toBe('default');
+    expect(
+      at(await request('mistral', 'magistral-small-latest', 'enabled', stream), 'reasoning_effort'),
     ).toBe('high');
-    expect((await request('moonshotai', 'kimi-k2.5', 'enabled', stream)).thinking.type).toBe(
-      'enabled',
-    );
-    expect((await request('moonshotai', 'kimi-k2.5', 'none', stream)).thinking.type).toBe(
+    expect(
+      at(await request('moonshotai', 'kimi-k2.5', 'enabled', stream), 'thinking', 'type'),
+    ).toBe('enabled');
+    expect(at(await request('moonshotai', 'kimi-k2.5', 'none', stream), 'thinking', 'type')).toBe(
       'disabled',
     );
-    expect((await request('minimax', 'MiniMax-M3.1', 'high', stream)).output_config.effort).toBe(
-      'high',
+    expect(
+      at(await request('minimax', 'MiniMax-M3.1', 'high', stream), 'output_config', 'effort'),
+    ).toBe('high');
+    expect(at(await request('zai', 'glm-4.7', 'enabled', stream), 'thinking', 'type')).toBe(
+      'enabled',
     );
-    expect((await request('zai', 'glm-4.7', 'enabled', stream)).thinking.type).toBe('enabled');
     const glmOff = await request('zai', 'glm-4.7', 'none', stream);
-    expect(glmOff.thinking.type).toBe('disabled');
-    expect(glmOff.reasoning_effort).toBeUndefined();
-    expect((await request('zai', 'glm-5.2', 'max', stream)).reasoning_effort).toBe('max');
-    expect((await request('openrouter', 'openai/gpt-5.4', 'high', stream)).reasoning.effort).toBe(
+    expect(at(glmOff, 'thinking', 'type')).toBe('disabled');
+    expect(at(glmOff, 'reasoning_effort')).toBeUndefined();
+    expect(at(await request('zai', 'glm-5.2', 'max', stream), 'reasoning_effort')).toBe('max');
+    expect(
+      at(await request('openrouter', 'openai/gpt-5.4', 'high', stream), 'reasoning', 'effort'),
+    ).toBe('high');
+    expect(at(await request('gateway', 'openai/gpt-5.4', 'high', stream), 'reasoning')).toBe(
       'high',
     );
-    expect((await request('gateway', 'openai/gpt-5.4', 'high', stream)).reasoning).toBe('high');
   },
 );
 test('budget-based providers use different native token budgets for low and high', async () => {
   for (const [provider, modelId, read] of [
-    ['anthropic', 'claude-sonnet-4-5', (body: Record<string, any>) => body.thinking.budget_tokens],
+    [
+      'anthropic',
+      'claude-sonnet-4-5',
+      (body: Schema.Json) => numberAt(body, 'thinking', 'budget_tokens'),
+    ],
     [
       'google',
       'gemini-2.5-flash',
-      (body: Record<string, any>) => body.generationConfig.thinkingConfig.thinkingBudget,
+      (body: Schema.Json) => numberAt(body, 'generationConfig', 'thinkingConfig', 'thinkingBudget'),
     ],
     [
       'cohere',
       'command-a-reasoning-08-2025',
-      (body: Record<string, any>) => body.thinking.token_budget,
+      (body: Schema.Json) => numberAt(body, 'thinking', 'token_budget'),
     ],
-    ['alibaba', 'qwen-plus', (body: Record<string, any>) => body.thinking_budget],
+    ['alibaba', 'qwen-plus', (body: Schema.Json) => numberAt(body, 'thinking_budget')],
   ] as const) {
     expect(read(await request(provider, modelId, 'high'))).toBeGreaterThan(
       read(await request(provider, modelId, 'low')),
@@ -132,7 +151,7 @@ test.each(['cerebras', 'togetherai', 'deepinfra', 'baseten', 'compatible', 'fire
         : provider === 'cerebras' || provider === 'compatible'
           ? 'gpt-oss-120b'
           : 'openai/gpt-oss-120b';
-    expect((await request(provider, id, 'high')).reasoning_effort).toBe('high');
+    expect(at(await request(provider, id, 'high'), 'reasoning_effort')).toBe('high');
   },
 );
 test('provider default omits explicit reasoning configuration', async () => {
@@ -143,22 +162,22 @@ test('provider default omits explicit reasoning configuration', async () => {
     ['openrouter', 'openai/gpt-5.4'],
   ] as const) {
     const body = await request(provider, id, 'provider-default');
-    expect(body.reasoning).toBeUndefined();
-    expect(body.thinking).toBeUndefined();
-    expect(body.generationConfig?.thinkingConfig).toBeUndefined();
+    expect(at(body, 'reasoning')).toBeUndefined();
+    expect(at(body, 'thinking')).toBeUndefined();
+    expect(at(body, 'generationConfig', 'thinkingConfig')).toBeUndefined();
   }
 });
 test.each([
   ['subscription', undefined],
   ['native openai', 'openai'],
 ] as const)('%s requests carry the conversation prompt cache key', async (_name, provider) => {
-  let body: Record<string, any> | undefined;
+  let body: Schema.Json | undefined;
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
-    body = JSON.parse(String(init.body));
+    body = decodeJson(String(init.body));
     throw Error('Captured request');
   });
-  const model = connectionModel(
-    provider
+  const model = testModel({
+    selected: provider
       ? {
           model: 'test',
           modelId: 'gpt-5.4',
@@ -167,19 +186,18 @@ test.each([
           effort: 'provider-default',
         }
       : { model: 'gpt-5.4', effort: 'provider-default' },
-    'http://127.0.0.1:43187',
-    'local',
-    async () => false,
-    'wisp-conversation',
-  );
+    send: fetchSend('http://127.0.0.1:43187'),
+    webSearchEnabled: searchEnabled(false),
+    cacheKey: 'wisp-conversation',
+  });
   await expect(
     model.doStream({
       prompt: [{ role: 'user', content: [{ type: 'text', text: 'Hello' }] }],
     }),
   ).rejects.toThrow('Captured request');
-  expect(body?.prompt_cache_key).toBe('wisp-conversation');
+  expect(at(body, 'prompt_cache_key')).toBe('wisp-conversation');
 });
-test('model requests name their Eve session for the bridge, not the provider', async () => {
+test('model requests name their agent session for the bridge, not the provider', async () => {
   const sessions: (string | null)[] = [];
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
     sessions.push(new Headers(init.headers).get('x-wisp-session'));
@@ -189,20 +207,18 @@ test('model requests name their Eve session for the bridge, not the provider', a
     prompt: [{ role: 'user' as const, content: [{ type: 'text' as const, text: 'Hello' }] }],
   };
   for (const sessionId of ['eve-session-test', undefined]) {
-    const model = connectionModel(
-      {
+    const model = testModel({
+      selected: {
         model: 'test',
         modelId: 'claude-sonnet-4-6',
         provider: 'anthropic',
         connectionId: '35302f8c-128a-48fb-98a1-9eb03bb71f72',
         effort: 'provider-default',
       },
-      'http://127.0.0.1:43187',
-      'local',
-      async () => false,
-      undefined,
+      send: fetchSend('http://127.0.0.1:43187'),
+      webSearchEnabled: searchEnabled(false),
       sessionId,
-    );
+    });
     await expect(model.doGenerate(options)).rejects.toThrow('Captured native request');
   }
   expect(sessions).toEqual(['eve-session-test', null]);

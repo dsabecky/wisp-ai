@@ -3,21 +3,27 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
+import { Schema } from 'effect';
+import { PackageManifest } from './support.ts';
 
 test('workspace sources declare their direct package imports', () => {
   const missing: string[] = [];
   const builtins = new Set(builtinModules);
   for (const directory of [
     'apps/agent',
-    'apps/bridge',
+    'apps/server',
     'apps/desktop',
     'apps/web',
+    'packages/db',
     'packages/protocol',
     'packages/releases',
+    'packages/wow-bridge',
     'scripts',
     'tests',
   ]) {
-    const pkg = JSON.parse(readFileSync(path.join(directory, 'package.json'), 'utf8'));
+    const pkg = Schema.decodeUnknownSync(PackageManifest)(
+      readFileSync(path.join(directory, 'package.json'), 'utf8'),
+    );
     const declared = new Set(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }));
     declared.add(pkg.name);
     const walk = (folder: string) => {
@@ -38,8 +44,10 @@ test('workspace sources declare their direct package imports', () => {
               continue;
             }
             const specifier = node.moduleSpecifier.text;
+            // `#` specifiers are the package's own subpath imports, not dependencies.
             if (
               specifier.startsWith('.') ||
+              specifier.startsWith('#') ||
               specifier.startsWith('node:') ||
               builtins.has(specifier)
             ) {
@@ -47,7 +55,7 @@ test('workspace sources declare their direct package imports', () => {
             }
             const dependency = specifier.startsWith('@')
               ? specifier.split('/').slice(0, 2).join('/')
-              : specifier.split('/')[0];
+              : specifier.replace(/\/.*$/s, '');
             if (!declared.has(dependency)) {
               missing.push(`${file}: ${dependency}`);
             }

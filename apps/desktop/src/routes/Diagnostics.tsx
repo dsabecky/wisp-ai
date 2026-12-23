@@ -1,17 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
-import { desktop } from '../api';
+import { useEffect } from 'react';
+import { nativeCall } from '../api/calls';
 import { ActionProgress } from '../components/ui/ActionProgress';
 import Icon from '../components/ui/Icon';
 import { Button, Card } from '../components/ui/Controls';
-import { desktopReadiness } from '../desktop-controller';
-import { useDesktop } from '../use-desktop';
+import { desktopReadiness, withDesktopSession } from '../desktop-controller';
+import { useCopyFeedback } from '../use-copy-feedback';
+import { useDesktop, useDesktopRun } from '../use-desktop';
 import { diagnosticsReport } from './diagnostics-report';
 
 export default function Diagnostics() {
   const app = useDesktop((state) => ({
     busyTarget: state.busyTarget,
     busy: state.busy,
-    work: state.actions.work,
     connectionError: state.connectionError,
     logs: state.logs,
     info: state.info,
@@ -20,14 +20,17 @@ export default function Diagnostics() {
     showLogs: state.actions.showLogs,
   }));
   const { showLogs } = app;
-  const [copied, setCopied] = useState('');
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const run = useDesktopRun();
+  const { message: copied, copy } = useCopyFeedback({
+    copied: 'Copied. Review it before sharing.',
+    failed: 'Couldn’t copy. Use Open folder instead.',
+    clearAfter: 4000,
+  });
   useEffect(() => {
     void showLogs();
   }, [showLogs]);
-  useEffect(() => () => clearTimeout(timer.current), []);
 
-  async function copyReport() {
+  function copyReport() {
     const report = diagnosticsReport({
       version: app.info?.version,
       platform: app.info?.platform,
@@ -38,14 +41,7 @@ export default function Diagnostics() {
       connectionError: app.connectionError,
       logs: app.logs,
     });
-    try {
-      await navigator.clipboard.writeText(report);
-      setCopied('Copied. Review it before sharing.');
-    } catch {
-      setCopied('Couldn’t copy. Use Open folder instead.');
-    }
-    clearTimeout(timer.current);
-    timer.current = setTimeout(() => setCopied(''), 4000);
+    void copy(report);
   }
 
   return (
@@ -70,7 +66,15 @@ export default function Diagnostics() {
             <Icon name="refresh" size={16} />
             Refresh
           </Button>
-          <Button onClick={() => app.work('Opening logs', () => desktop('open_logs'))}>
+          <Button
+            onClick={() =>
+              void run(
+                withDesktopSession((session) =>
+                  session.work('Opening logs', nativeCall('open_logs')),
+                ),
+              )
+            }
+          >
             Open folder
           </Button>
         </div>
@@ -89,7 +93,7 @@ export default function Diagnostics() {
         tabIndex={0}
         className="logs catalog-scroll mt-3 mb-0 min-h-[min(240px,40vh)] max-h-[55vh] overflow-auto rounded-[8px] border border-solid border-border bg-sidebar p-3 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-[#a5b7be] [overflow-wrap:anywhere]"
       >
-        {app.logs || 'No activity loaded yet. Refresh to read the local bridge logs.'}
+        {app.logs || 'No activity loaded yet. Refresh to read the local server logs.'}
       </pre>
       <p className="selectable mt-2 mb-0 text-xs text-muted [overflow-wrap:anywhere]">
         Data location: {app.info?.dataDirectory || 'Available in the installed app'}

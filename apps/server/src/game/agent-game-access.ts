@@ -1,0 +1,239 @@
+import {
+  characterSections,
+  gearSearchInspectionSchema,
+  inspectionParseOptions,
+  inspectionSchema,
+  itemSourcesInput,
+} from '@wisp/agent/contract/game-inspection';
+import { HostError } from '@wisp/agent/engine';
+import { Effect, Layer, Schema } from 'effect';
+import {
+  inspectionResults,
+  gameReading,
+  itemSourcesResult,
+  type GameInspection,
+} from '@wisp/agent/contract/game';
+import * as Game from '@wisp/agent/contract/game';
+import { actionParseOptions, actionSchema, actionTools } from '@wisp/agent/contract/game-actions';
+import { rejectUnknownKeys } from '@wisp/protocol/checks';
+import { expectedCharacter } from '@wisp/protocol/character-key';
+import { Everloot, McpManager } from '@wisp/agent/mcp';
+import type { Connection, GameCall } from '@wisp/wow-bridge';
+import { queryCharacterSections } from '#/turns';
+import { CapabilitySettings } from '#/capabilities';
+import { SessionState } from '#/session';
+import { itemSources, searchGear } from '#/integrations/everloot';
+import { GameConnection } from './connection.ts';
+import { readLoadedItems, retriesItemLoading } from './item-loading.ts';
+
+const inspectionTools = {
+  settings: 'get_settings',
+  npc_locations: 'find_npc_locations',
+  questie_quest: 'get_quest',
+  questie_chain: 'get_quest_chain',
+  object_locations: 'find_object_locations',
+  stored_item: 'find_item',
+  item_prices: 'get_item_prices',
+  polestar_guide: 'get_guide_step',
+  reference: 'inspect_reference',
+  progression: 'query_progression',
+  target: 'inspect_target',
+  trainer: 'inspect_trainer',
+  flight_paths: 'inspect_flight_paths',
+  dungeons: 'query_dungeons',
+  training: 'query_training',
+  chat: 'read_chat',
+  combat: 'read_combat',
+  resources: 'query_resources',
+  compare_items: 'compare_items',
+  search_armor: 'search_armor',
+  search_weapons: 'search_weapons',
+  // Direct candidate reads are the live portion of the agent's dungeon loot tool.
+  gear_candidates: 'dungeon_loot',
+  auctions: 'inspect_auctions',
+  macros: 'inspect_macros',
+  map: 'inspect_map',
+  hearthstone: 'inspect_hearthstone',
+} satisfies Record<GameInspection['kind'], string>;
+
+interface Dependencies {
+  requestGame: Connection['request'];
+  mcpManager: Pick<McpManager.Interface, 'call'>;
+}
+
+/** The game port refused a call: the chat may not reach the game, or not with this tool. */
+class GameAccessRefused extends Schema.TaggedError<GameAccessRefused>()('GameAccessRefused', {
+  message: Schema.String,
+}) {}
+
+const noConnection = Effect.fail(
+  new GameAccessRefused({ message: 'No active connection for this character' }),
+);
+
+/** A failure of the game port: the agent reads the message of the error it carries. */
+const hostFailure = Effect.mapError((cause: unknown) => new HostError({ cause }));
+const parseReading = Schema.decodeUnknownEffect(gameReading);
+const decodeInspection = Schema.decodeUnknownEffect(inspectionSchema);
+const decodeGearSearch = Schema.decodeUnknownEffect(gearSearchInspectionSchema);
+const decodeSections = Schema.decodeUnknownEffect(characterSections);
+const decodeItemSources = Schema.decodeUnknownEffect(itemSourcesInput);
+const decodeAction = Schema.decodeUnknownEffect(actionSchema);
+const decodeCandidates = Schema.decodeUnknownEffect(inspectionResults.gear_candidates);
+
+/** The agent's game port, for the working chat of the session that asks, on `SessionState`. */
+export const make = Effect.fnUntraced(function* (deps: Dependencies) {
+  const sessionState = yield* SessionState;
+  const capabilitySettings = yield* CapabilitySettings;
+  const authorize = Effect.fnUntraced(function* (session: string, tool: string, mutates = false) {
+    const { activeTransport: owner, chats } = yield* sessionState.get;
+    const chat = chats.find((chat) => chat.agentSession === session && chat.status === 'working');
+    if (!owner || !chat || chat.owner !== owner) {
+      return yield* noConnection;
+    }
+    if (mutates && chat.proactive) {
+      return yield* new GameAccessRefused({
+        message:
+          'Automatic suggestions cannot change settings, memory, panels, macros or map markers',
+      });
+    }
+    if (!(yield* capabilitySettings.enabled('tool:' + tool))) {
+      return yield* new GameAccessRefused({ message: 'This tool is disabled in Settings' });
+    }
+    const character = chat.characterKey;
+    const request = (operation: GameCall['operation']) =>
+      Effect.flatMap(sessionState.get, (current) => {
+        // The chat as the session holds it now: each change stores a new one.
+        const live = current.chats.find((entry) => entry.id === chat.id);
+        if (
+          current.activeTransport !== owner ||
+          !live ||
+          live.owner !== owner ||
+          live.characterKey !== character ||
+          live.agentSession !== session ||
+          live.status !== 'working'
+        ) {
+          return noConnection;
+        }
+        return deps.requestGame({ chat: chat.id, session: owner, agent: true, operation });
+      });
+    return { chat, character, request };
+  });
+
+  const everlootAllowed = (tool: Everloot.LookupTool) =>
+    Effect.zipWith(
+      capabilitySettings.enabled('mcp:' + Everloot.name),
+      capabilitySettings.enabled('mcp_tool:' + Everloot.name + ':' + tool),
+      (server, lookup) => server && lookup,
+    );
+  /** Everloot's catalog, on the shared MCP connection, while its capability is on. */
+  const readEverloot = (tool: Everloot.LookupTool, args: Record<string, unknown>) =>
+    Everloot.read(deps.mcpManager, tool, args, everlootAllowed(tool));
+
+  type InspectionKind = GameInspection['kind'];
+  type InspectionArgs<K extends InspectionKind> = Extract<GameInspection, { kind: K }>['args'];
+
+  const inspectionMethod = <K extends InspectionKind, A>(kind: K, schema: Schema.Decoder<A>) => {
+    const decode = Schema.decodeUnknownEffect(schema);
+    return Effect.fn(`GameAccess.inspect.${kind}`)(function* (
+      session: string,
+      args: InspectionArgs<K>,
+    ) {
+      const inspection = yield* decodeInspection({ kind, args }, inspectionParseOptions(kind));
+      const { request } = yield* authorize(session, inspectionTools[kind]);
+      const read = request({ kind: 'inspect', inspection });
+      return yield* (retriesItemLoading(inspection) ? readLoadedItems(read) : read).pipe(
+        Effect.flatMap(decode),
+      );
+    }, hostFailure);
+  };
+
+  const gearSearchMethod = <K extends 'search_armor' | 'search_weapons'>(kind: K) =>
+    Effect.fn(`GameAccess.inspect.${kind}`)(function* (session: string, args: InspectionArgs<K>) {
+      const inspection = yield* decodeGearSearch({ kind, args }, rejectUnknownKeys);
+      const { request } = yield* authorize(session, inspectionTools[kind]);
+      if (!(yield* everlootAllowed('item_categories'))) {
+        return yield* new GameAccessRefused({
+          message:
+            'Gear search needs the Everloot integration and its item categories tool, which are off in Settings',
+        });
+      }
+      return yield* searchGear(
+        inspection,
+        (candidateRead) =>
+          readLoadedItems(request({ kind: 'inspect', inspection: candidateRead })).pipe(
+            Effect.flatMap(decodeCandidates),
+          ),
+        readEverloot,
+      ).pipe(Effect.tap(Schema.decodeUnknownEffect(inspectionResults[kind])));
+    }, hostFailure);
+
+  return Game.Service.of({
+    readCharacter: Effect.fn('GameAccess.readCharacter')(function* (session, input, refresh) {
+      const sections = yield* decodeSections(input);
+      const { chat, request } = yield* authorize(session, 'query_character');
+      return yield* queryCharacterSections(
+        chat,
+        sections,
+        (sections) => request({ kind: 'read', sections }).pipe(Effect.flatMap(parseReading)),
+        refresh,
+      );
+    }, hostFailure),
+    itemSources: Effect.fn('GameAccess.itemSources')(function* (session, input) {
+      const { itemIds } = yield* decodeItemSources(input, rejectUnknownKeys);
+      const { request } = yield* authorize(session, 'item_sources');
+      const everloot = yield* everlootAllowed('entity_relations');
+      const questie = yield* capabilitySettings.enabled('integration:questie');
+      const auctionator =
+        (yield* capabilitySettings.enabled('integration:auctionator')) &&
+        (yield* capabilitySettings.enabled('tool:get_item_prices'));
+      return yield* itemSources(
+        itemIds,
+        (input) => request({ kind: 'inspect', inspection: input }),
+        { everloot, questie, auctionator, readEverloot },
+      ).pipe(Effect.tap(Schema.decodeUnknownEffect(itemSourcesResult)));
+    }, hostFailure),
+    readSettings: inspectionMethod('settings', inspectionResults.settings),
+    findNpcLocations: inspectionMethod('npc_locations', inspectionResults.npc_locations),
+    readQuestieQuest: inspectionMethod('questie_quest', inspectionResults.questie_quest),
+    readQuestieChain: inspectionMethod('questie_chain', inspectionResults.questie_chain),
+    findObjectLocations: inspectionMethod('object_locations', inspectionResults.object_locations),
+    findStoredItem: inspectionMethod('stored_item', inspectionResults.stored_item),
+    readItemPrices: inspectionMethod('item_prices', inspectionResults.item_prices),
+    readPolestarGuide: inspectionMethod('polestar_guide', inspectionResults.polestar_guide),
+    readReference: inspectionMethod('reference', inspectionResults.reference),
+    readProgression: inspectionMethod('progression', inspectionResults.progression),
+    readTarget: inspectionMethod('target', inspectionResults.target),
+    readTrainer: inspectionMethod('trainer', inspectionResults.trainer),
+    readFlightPaths: inspectionMethod('flight_paths', inspectionResults.flight_paths),
+    readDungeons: inspectionMethod('dungeons', inspectionResults.dungeons),
+    readTraining: inspectionMethod('training', inspectionResults.training),
+    readChat: inspectionMethod('chat', inspectionResults.chat),
+    readCombat: inspectionMethod('combat', inspectionResults.combat),
+    readResources: inspectionMethod('resources', inspectionResults.resources),
+    compareItems: inspectionMethod('compare_items', inspectionResults.compare_items),
+    searchArmor: gearSearchMethod('search_armor'),
+    searchWeapons: gearSearchMethod('search_weapons'),
+    readGearCandidates: inspectionMethod('gear_candidates', inspectionResults.gear_candidates),
+    readAuctions: inspectionMethod('auctions', inspectionResults.auctions),
+    readMacros: inspectionMethod('macros', inspectionResults.macros),
+    readMap: inspectionMethod('map', inspectionResults.map),
+    readHearthstone: inspectionMethod('hearthstone', inspectionResults.hearthstone),
+    runGameAction: Effect.fn('GameAccess.runGameAction')(function* (session, input) {
+      const action = yield* decodeAction(input, actionParseOptions(input.kind));
+      const { character, request } = yield* authorize(session, actionTools[action.kind], true);
+      return yield* request({
+        kind: 'act',
+        action: { ...action, expectedCharacter: expectedCharacter(character) },
+      }).pipe(Effect.flatMap(parseReading));
+    }, hostFailure),
+  });
+});
+
+/** The agent's game port, on the running transport and the shared MCP manager. */
+export const layer = Layer.effect(
+  Game.Service,
+  Effect.gen(function* () {
+    const connection = yield* GameConnection;
+    return yield* make({ requestGame: connection.request, mcpManager: yield* McpManager.Service });
+  }),
+);

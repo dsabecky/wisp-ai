@@ -1,58 +1,48 @@
 import { test } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
+import { Result } from 'effect';
 import {
   DOWNLINK_HELPERS,
   DOWNLINK_KIND,
   FIRST,
   LAST,
   encodeFrame,
-} from '../../packages/protocol/src/mailbox.ts';
-const require = createRequire(import.meta.url);
-const { lua, lauxlib, lualib, to_luastring, to_jsstring } = require('fengari');
+} from '@wisp/wow-bridge/mailbox';
+import { createLuaRuntime, publishFrame } from './lua-runtime.ts';
 
 function transportHarness() {
-  const L = lauxlib.luaL_newstate();
-  lualib.luaL_openlibs(L);
-  const run = (code: string) => {
-    if (lauxlib.luaL_dostring(L, to_luastring(code)) !== lua.LUA_OK) {
-      throw new Error(to_jsstring(lua.lua_tolstring(L, -1)));
-    }
-  };
-  run(readFileSync('addon/tests/fixtures/transport.lua', 'utf8'));
-  lua.lua_pushcfunction(L, () => {
-    const revision = lua.lua_tonumber(L, 1);
-    const frame = encodeFrame({
-      kind: DOWNLINK_KIND,
-      flags: FIRST | LAST,
-      generation: 17,
-      sequence: revision & 65535,
-      payload: Buffer.from(JSON.stringify({ r: revision })),
-    });
-    lua.lua_getglobal(L, to_luastring('disk'));
-    for (const [index, name] of DOWNLINK_HELPERS.entries()) {
-      lua.lua_pushboolean(L, Boolean(frame[index >> 3] & (1 << (index % 8))));
-      lua.lua_setfield(L, -2, to_luastring(name));
-    }
-    lua.lua_pop(L, 1);
-    lua.lua_pushnumber(L, revision);
-    lua.lua_setglobal(L, to_luastring('nextRev'));
-    return 0;
-  });
-  lua.lua_setglobal(L, to_luastring('publishRevision'));
-  for (const name of ['Namespace.lua', 'Shared/Numbers.lua', 'Transport/Transport.lua']) {
-    run(
-      `assert(load(${JSON.stringify(readFileSync('addon/WispAI/' + name, 'utf8'))}))('WispAI',ns)`,
+  const runtime = createLuaRuntime();
+  runtime.runFile('addon/tests/fixtures/transport.lua');
+  runtime.defineFunction('publishRevision', (args) => {
+    const revision = args.number(1);
+    const frame = Result.getOrThrow(
+      encodeFrame({
+        kind: DOWNLINK_KIND,
+        flags: FIRST | LAST,
+        generation: 17,
+        sequence: revision & 65535,
+        payload: Buffer.from(JSON.stringify({ r: revision })),
+      }),
     );
+    publishFrame(runtime, frame, DOWNLINK_HELPERS);
+    runtime.setGlobal('nextRev', revision);
+    return undefined;
+  });
+  for (const name of ['Namespace.lua', 'Shared/Numbers.lua', 'Transport/Transport.lua']) {
+    runtime.loadAddonFile(name);
   }
-  run('ns.Transport.StartTransport()');
-  return run;
+  runtime.run('ns.Transport.StartTransport()');
+  return runtime.run;
 }
 
-test('idle clients consume no channels, duplicate replies back off, and user actions wake reads', () => {
-  const run = transportHarness();
-  run(
-    `
+// A long synchronous Fengari simulation: about 2 s alone, several times that on a
+// loaded CI runner while other suites run in parallel.
+test(
+  'idle clients consume no channels, duplicate replies back off, and user actions wake reads',
+  { timeout: 20_000 },
+  () => {
+    const run = transportHarness();
+    run(
+      `
 ns.Transport.Send({ type = "hello" })
 timers[.04]()
 publishRevision(1)
@@ -71,9 +61,9 @@ assert(
     "an hour of idle heartbeats must consume zero additional bulk channels"
 )
 `,
-  );
-  run(
-    `
+    );
+    run(
+      `
 ns.chats[1].status = "working"
 local before = loads
 for index = 1, 240 do
@@ -89,8 +79,9 @@ now=now+.1
 timers[0.5]()
 assert(loads == before + 1 and ns.rev == 2, "new actions must bypass the backoff immediately")
 `,
-  );
-});
+    );
+  },
+);
 
 test('startup keeps reading after hello is acknowledged while the agent is still starting', () => {
   const run = transportHarness();
@@ -301,7 +292,7 @@ end
 for _=1,100 do step() end
 -- The host answers. Every game save writes its stale in-memory downlink bits,
 -- so the host rewrites its control after each finished uplink packet (it holds
--- off while a packet's last frame is still pending, as the bridge does).
+-- off while a packet's last frame is still pending, as the server does).
 publishRevision(1)
 local published={}
 for name,value in pairs(disk)do published[name]=value end

@@ -1,13 +1,24 @@
-import { defaultCapabilities } from '@wisp/protocol/capabilities';
+import { Predicate, Schema } from 'effect';
 import { expect, test } from 'vitest';
 import { keyPages } from './components/connections/ConnectionEditor';
-import { integrationGuide } from './components/integrations/integration-guides';
-import capabilityFile from '../src-tauri/capabilities/default.json';
+import { integrationGuideLinks } from './components/integrations/integration-guides';
+import capabilityJson from '../src-tauri/capabilities/default.json';
 
 // The opener plugin turns clicks on `target="_blank"` links into `open_url`
 // calls, which Tauri rejects unless the main window's capability allows the URL.
-type Permission = string | { identifier: string; allow?: { url: string }[] };
-const capability = capabilityFile as { permissions: Permission[] };
+const capability = Schema.decodeUnknownSync(
+  Schema.Struct({
+    permissions: Schema.Array(
+      Schema.Union([
+        Schema.String,
+        Schema.Struct({
+          identifier: Schema.String,
+          allow: Schema.optional(Schema.Array(Schema.Struct({ url: Schema.String }))),
+        }),
+      ]),
+    ),
+  }),
+)(capabilityJson);
 const allowed = capability.permissions
   .flatMap((permission) =>
     typeof permission === 'object' && permission.identifier === 'opener:allow-open-url'
@@ -22,15 +33,15 @@ const allowed = capability.permissions
 const links = [
   'https://wisp.fedeya.sh/changelog',
   'https://wisp.fedeya.sh/changelog?channel=nightly',
-  ...Object.values(keyPages),
-  ...defaultCapabilities().flatMap(({ id }) => integrationGuide(id)?.link?.url ?? []),
+  ...Object.values(keyPages).filter(Predicate.isString),
+  ...integrationGuideLinks(),
 ];
 
 test('every external link in the desktop app is allowed by the opener capability', () => {
   expect(links.length).toBeGreaterThan(8);
   for (const link of links) {
     // The opener script sends the normalized URL, as `new URL(href)` serializes it.
-    const url = new URL(link!).href;
+    const url = new URL(link).href;
     expect(
       allowed.some((pattern) => pattern.test(url)),
       url,
