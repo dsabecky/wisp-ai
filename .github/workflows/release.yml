@@ -37,7 +37,6 @@ jobs:
         with:
           fetch-depth: 0
       - uses: ./.github/actions/setup-workspace
-        if: inputs.channel == 'stable'
       - name: Resolve the Nightly to promote
         id: stable
         if: inputs.channel == 'stable'
@@ -46,6 +45,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NIGHTLY_TAG: ${{ inputs.nightly }}
           RELEASE_VERSION: ${{ inputs.version }}
+      # One Nightly version for both platform jobs: a Stable tag published
+      # between their checkouts must not stamp two different filenames.
+      - name: Resolve the Nightly version
+        id: nightly
+        if: inputs.channel != 'stable'
+        run: node scripts/resolve-nightly-version.ts
       - name: Resolve the release source
         id: resolve
         shell: bash
@@ -53,11 +58,12 @@ jobs:
           CHANNEL: ${{ inputs.channel == 'stable' && 'stable' || 'nightly' }}
           STABLE_SHA: ${{ steps.stable.outputs.sha }}
           STABLE_VERSION: ${{ steps.stable.outputs.version }}
+          NIGHTLY_VERSION: ${{ steps.nightly.outputs.version }}
         run: |
           if [ "$GITHUB_REF" != refs/heads/main ]; then echo 'Releases are built from main.' >&2; exit 1; fi
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "sha=${STABLE_SHA:-$GITHUB_SHA}" >> "$GITHUB_OUTPUT"
-          echo "version=$STABLE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "version=${STABLE_VERSION:-$NIGHTLY_VERSION}" >> "$GITHUB_OUTPUT"
   release-inputs:
     runs-on: ubuntu-latest
     permissions:
@@ -128,6 +134,7 @@ jobs:
           if ($version -ne $desktopVersion -or $version -ne $tauriVersion -or $version -ne $cargoVersion) { throw 'App versions must match.' }
           # A Nightly built before Stable promotion existed would build itself as a Nightly again.
           if ($env:RELEASE_CHANNEL -eq 'stable' -and $version -ne $env:RELEASE_VERSION) { throw 'This Nightly predates Stable promotion; promote a newer one.' }
+          if ($version -ne $env:RELEASE_VERSION) { throw 'App version must match the resolved release version.' }
       - uses: dtolnay/rust-toolchain@stable
       - run: pnpm ui:build
       - name: Fingerprint native executable inputs
@@ -200,7 +207,7 @@ jobs:
             file \
             libxdo-dev
       - uses: ./.github/actions/setup-workspace
-      # Same version stamp as the Windows job, in this checkout only.
+      # Stamp the version resolved for this run, in this checkout only.
       - name: Prepare version and shared release notes
         run: node scripts/prepare-release.ts
         env:
@@ -217,7 +224,7 @@ jobs:
             echo 'Configure TAURI_SIGNING_PRIVATE_KEY before building a release.' >&2
             exit 1
           fi
-          node --input-type=module -e 'import { readFileSync } from "node:fs"; const version = JSON.parse(readFileSync("package.json", "utf8")).version; const desktopVersion = JSON.parse(readFileSync("apps/desktop/package.json", "utf8")).version; const tauriVersion = JSON.parse(readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version; const cargo = readFileSync("apps/desktop/src-tauri/Cargo.toml", "utf8"); const cargoVersion = cargo.match(/^version = "([^"]+)"/m)?.[1]; if (!/^\d+\.\d+\.\d+(-nightly\.\d+\.\d+)?$/.test(version)) throw Error("Expected a stable or nightly release version."); if (version !== desktopVersion || version !== tauriVersion || version !== cargoVersion) throw Error("App versions must match."); if (process.env.RELEASE_CHANNEL === "stable" && version !== process.env.RELEASE_VERSION) throw Error("This Nightly predates Stable promotion; promote a newer one.");'
+          node --input-type=module -e 'import { readFileSync } from "node:fs"; const version = JSON.parse(readFileSync("package.json", "utf8")).version; const desktopVersion = JSON.parse(readFileSync("apps/desktop/package.json", "utf8")).version; const tauriVersion = JSON.parse(readFileSync("apps/desktop/src-tauri/tauri.conf.json", "utf8")).version; const cargo = readFileSync("apps/desktop/src-tauri/Cargo.toml", "utf8"); const cargoVersion = cargo.match(/^version = "([^"]+)"/m)?.[1]; if (!/^\d+\.\d+\.\d+(-nightly\.\d+\.\d+)?$/.test(version)) throw Error("Expected a stable or nightly release version."); if (version !== desktopVersion || version !== tauriVersion || version !== cargoVersion) throw Error("App versions must match."); if (process.env.RELEASE_CHANNEL === "stable" && version !== process.env.RELEASE_VERSION) throw Error("This Nightly predates Stable promotion; promote a newer one."); if (version !== process.env.RELEASE_VERSION) throw Error("App version must match the resolved release version.");'
       - uses: dtolnay/rust-toolchain@stable
       - run: pnpm ui:build
       - name: Fingerprint native executable inputs
@@ -276,7 +283,7 @@ jobs:
       - name: Restore the built version
         run: node scripts/release-version.ts "$RELEASE_VERSION"
         env:
-          RELEASE_VERSION: ${{ needs.windows.outputs.version }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
       # A promoted Nightly may predate the verifier, so it comes from this workflow's
       # revision; it still reads the version and trusted key from the built source.
       # The verifier runs on Effect, so the scripts' dependencies are installed from
